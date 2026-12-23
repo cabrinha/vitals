@@ -3,7 +3,7 @@
 Package {
     name: "vitals"
     version: "0.1.0"
-    toolchain: "0.0.20"
+    toolchain: "0.0.21"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
     deps: [
