@@ -1,7 +1,7 @@
 /// OpenTelemetry metrics data model matching OTLP v1.x (`Gauge`, `Sum`, `Histogram`,
 /// `NumberDataPoint`, `HistogramDataPoint`, `Exemplar`, `ScopeMetrics`, `ResourceMetrics`,
 /// and `ExportMetricsRequest` / `ExportMetricsResponse`).
-namespace otel_metrics
+namespace vitals
 
 /// Bitmask for `DataPointFlags.DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK` (`1`).
 pub const DATA_POINT_FLAG_NO_RECORDED_VALUE: u32 = 1u32

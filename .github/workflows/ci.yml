@@ -31,8 +31,8 @@ jobs:
 
       - name: Lint
         run: |
-          if blood lint 2>&1 | grep -E '^(src/|otel_metrics\.)'; then
-            echo "Lint findings in otel_metrics"
+          if blood lint 2>&1 | grep -E '^(src/|vitals\.)'; then
+            echo "Lint findings in vitals"
             exit 1
           fi
 

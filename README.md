@@ -1,40 +1,42 @@
-# blood-otel (`otel_metrics`)
+# vitals
 
-[![CI](https://github.com/cabrinha/blood-otel/actions/workflows/ci.yml/badge.svg)](https://github.com/cabrinha/blood-otel/actions/workflows/ci.yml)
+[![CI](https://github.com/cabrinha/vitals/actions/workflows/ci.yml/badge.svg)](https://github.com/cabrinha/vitals/actions/workflows/ci.yml)
 ![Blood 0.0.19](https://img.shields.io/badge/blood-0.0.19-crimson)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-Pure-Blood **OpenTelemetry OTLP Metrics v1.x** (`/v1/metrics`) library built on Blood's first-party `otel`, `proto`, and `http` packages.
+Full-spectrum **OpenTelemetry (Traces, Metrics, and Logs)** for the [Blood](https://blood-lang.org) programming language over OTLP/HTTP (Protobuf and JSON).
 
-Blood's standard `otel` package ships W3C tracing and OTLP trace export (`/v1/traces`), while leaving OTLP metrics unimplemented. `blood-otel` (`otel_metrics`) fills that gap without duplicating any core types — it reuses `otel.Resource`, `otel.Scope`, `otel.Attribute`, `otel.TraceId`, `otel.SpanId`, `otel.OtlpHttpConfig`, `otel.OtlpProtocol`, `otel.Compression`, and `otel.Error` directly so metrics and traces share one resource and context model.
+Blood's built-in `otel` package ships W3C tracing and `/v1/traces` export. **`vitals`** builds directly on top of `otel`, `proto`, and `http` to deliver **OTLP Metrics v1.x (`/v1/metrics`)**, **OTLP Logs v1.x (`/v1/logs`)**, and a unified **`Telemetry`** exporter that ships all three signals with one shared `otel.Resource`, `otel.Scope`, and `OTEL_*` environment configuration.
 
 ## Highlights
 
-- **OTLP Metrics v1.x data model** ([`src/metric.blood`](src/metric.blood)): `Gauge`, `Sum`, `Histogram`, `NumberDataPoint` (`.int`, `.float`), `HistogramDataPoint`, `Exemplar`, `AggregationTemporality`, `ScopeMetrics`, `ResourceMetrics`, `ExportMetricsRequest`, `MetricsPartialSuccess`, `ExportMetricsResponse`, and `DATA_POINT_FLAG_NO_RECORDED_VALUE`.
-- **Single-pass OTLP/Protobuf codec** ([`src/proto.blood`](src/proto.blood)): precomputes exact submessage wire lengths for forward serialization into a single buffer (zero temporary sub-buffers, zero `memmove` fixups). Handles `sfixed64` (`as_int`), `fixed64` timestamps/counts/buckets, proto3 `oneof`/`optional` default preservation (`0`, `0.0`, empty `Gauge`), packed and unpacked repeated `fixed64`/`double`, and `oneof` overwrite clearing.
-- **OTLP/HTTP JSON codec** ([`src/json.blood`](src/json.blood)): conforms to the OTLP Proto3 JSON mapping — lowerCamelCase keys, lowercase hex `traceId`/`spanId`, quoted 64-bit integer strings, standard base64 `bytesValue`, IEEE-754 `"NaN"`/`"Infinity"`/`"-Infinity"` double encoding, and strict `partialSuccess` response decoding.
-- **OTLP/HTTP exporter & env config** ([`src/http.blood`](src/http.blood)): `config_from_env()` with full OpenTelemetry signal-override precedence, reusable encode and gzip buffers, bounded exponential-backoff retries honoring `Retry-After` on `429`/`502`/`503`/`504`, and zero-network testing over `http.Client.Stub`.
+- **Traces (`/v1/traces`)** — wraps Blood's first-party `otel.OtlpHttpExporter` so spans, metrics, and logs share one resource, scope, and trace context (`otel.TraceId`, `otel.SpanId`, `otel.SpanContext`).
+- **Metrics (`/v1/metrics`)** ([`src/metric.blood`](src/metric.blood), [`src/metrics_proto.blood`](src/metrics_proto.blood), [`src/metrics_json.blood`](src/metrics_json.blood)) — `Gauge`, `Sum`, `Histogram`, `NumberDataPoint` (`.int`, `.float`), `HistogramDataPoint`, trace-linked `Exemplar`, `AggregationTemporality`, and `DATA_POINT_FLAG_NO_RECORDED_VALUE`.
+- **Logs (`/v1/logs`)** ([`src/log.blood`](src/log.blood), [`src/logs_proto.blood`](src/logs_proto.blood), [`src/logs_json.blood`](src/logs_json.blood)) — `SeverityNumber` (`0..=24` with `.default_text()`), `LogRecord` (`.trace`, `.debug`, `.info`, `.warn`, `.error`, `.fatal`, `.with_span_context(ctx)`), `AnyValue` bodies, structured `event_name`, and `observed_time_unix_nano`.
+- **Single-pass OTLP/Protobuf codecs** — precomputes exact submessage wire lengths for forward serialization into one buffer (zero temporary sub-buffers, zero `memmove` fixups). Handles `sfixed64` (`as_int`), `fixed64`/`fixed32`, proto3 `oneof`/`optional` defaults, packed + unpacked repeated fields, and `oneof` overwrite clearing.
+- **OTLP/HTTP JSON codecs** — conforms to the OTLP Proto3 JSON mapping: lowerCamelCase keys, lowercase hex `traceId`/`spanId`, quoted 64-bit integer strings, standard base64 `bytesValue`, IEEE-754 `"NaN"`/`"Infinity"`/`"-Infinity"` doubles, and strict `partialSuccess` decoding.
+- **Unified OTLP/HTTP transport** ([`src/http.blood`](src/http.blood)) — `Telemetry.from_env(scope)` plus standalone `MetricsExporter` and `LogsExporter` with reusable encode/gzip buffers, bounded retries honoring `Retry-After` on `429`/`502`/`503`/`504`, and zero-network testing via `http.Client.Stub`.
 
 ## Install
 
-Run `blood pkg add` to print the required `Dep` and `Grant` entries for your `package.blood` (`--name otel_metrics` is required because Blood package names cannot contain hyphens):
+No `--name` flag needed — `vitals` is a valid Blood package identifier:
 
 ```sh
-blood pkg add github:cabrinha/blood-otel@v0.1.0 --name otel_metrics
+blood pkg add github:cabrinha/vitals@v0.1.0
 ```
 
-Or add `otel_metrics` directly to your `package.blood` alongside `otel`:
+Or add `vitals` directly to your `package.blood` alongside `otel`:
 
 ```blood
 deps: [
     Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Dep { name: "otel_metrics", source: .Git { url: "https://github.com/cabrinha/blood-otel.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "vitals", source: .Git { url: "https://github.com/cabrinha/vitals.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
-    Grant { via: ["otel_metrics", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["otel_metrics", "http", "schedule"], caps: [.Clock] }
-    Grant { via: ["otel_metrics", "http", "tls"], caps: [.Fs] }
-    Grant { via: ["otel_metrics", "http", "tls.io"], caps: [.Fs, .Net] }
+    Grant { via: ["vitals", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["vitals", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["vitals", "http", "tls"], caps: [.Fs] }
+    Grant { via: ["vitals", "http", "tls.io"], caps: [.Fs, .Net] }
 ]
 ```
 
@@ -44,21 +46,23 @@ Then lock and fetch dependencies:
 blood pkg lock
 ```
 
-## Quick start
+## Quick start (all three signals)
 
-Exporting a monotonic counter (`Sum`) over OTLP/HTTP using standard `OTEL_*` environment variables:
+Initialize one `vitals.Telemetry` client from standard `OTEL_*` environment variables and ship spans, metrics, and trace-correlated logs:
 
 ```blood
-let resource: otel.Resource = otel.resource_from_env()
-let scope: otel.Scope = otel.Scope.new("billing.http", "1.0.0")
-let cfg: otel.OtlpHttpConfig = otel_metrics.config_from_env()?
-let exporter: otel_metrics.OtlpHttpExporter = otel_metrics.OtlpHttpExporter.new(move cfg)
-
+let scope: otel.Scope = otel.Scope.new("billing.api", "1.0.0")
+let tel: vitals.Telemetry = vitals.Telemetry.from_env(move scope)?
 let now_ns: u64 = std.sys.Clock.now()
-let requests: otel_metrics.Metric = otel_metrics.Metric.sum(
+
+// 1. Export a trace span -> /v1/traces
+let _ = tel.export_spans([span])?
+
+// 2. Export a monotonic Sum counter -> /v1/metrics
+let requests: vitals.Metric = vitals.Metric.sum(
     "http.server.request.count",
     [
-        otel_metrics.NumberDataPoint.int(
+        vitals.NumberDataPoint.int(
             now_ns,
             1i64,
             [
@@ -72,28 +76,31 @@ let requests: otel_metrics.Metric = otel_metrics.Metric.sum(
     "Total HTTP requests handled",
     "{request}",
 )
+let _ = tel.export_metrics([move requests])?
 
-let resp: otel_metrics.ExportMetricsResponse = exporter.export_metrics(resource, scope, [move requests])?
-if resp.partial_success is .Some(ps) {
-    // Collector accepted the batch with rejected points or a warning message.
-    let _ = ps.rejected_data_points
-}
+// 3. Export a trace-correlated log record -> /v1/logs
+let record: vitals.LogRecord = vitals.LogRecord.info(
+    now_ns,
+    "order created",
+    [otel.Attribute.str("order.id", "ord-42")],
+).with_span_context(span.context)
+let _ = tel.export_logs([move record])?
 ```
 
 ### Gauges, histograms, and trace-linked exemplars
 
 ```blood
-let temp: otel_metrics.Metric = otel_metrics.Metric.gauge(
+let temp: vitals.Metric = vitals.Metric.gauge(
     "system.cpu.temperature",
-    [otel_metrics.NumberDataPoint.float(now_ns, 62.5, [otel.Attribute.str("core", "0")])],
+    [vitals.NumberDataPoint.float(now_ns, 62.5, [otel.Attribute.str("core", "0")])],
     "CPU package temperature",
     "Cel",
 )
 
-let latency: otel_metrics.Metric = otel_metrics.Metric.histogram(
+let latency: vitals.Metric = vitals.Metric.histogram(
     "http.server.request.duration",
     [
-        otel_metrics.HistogramDataPoint {
+        vitals.HistogramDataPoint {
             attributes: [otel.Attribute.str("http.route", "/orders")],
             start_time_unix_nano: start_ns,
             time_unix_nano: now_ns,
@@ -102,11 +109,11 @@ let latency: otel_metrics.Metric = otel_metrics.Metric.histogram(
             bucket_counts: [1u64, 2u64, 1u64, 1u64],
             explicit_bounds: [0.05, 0.25, 1.0],
             exemplars: [
-                otel_metrics.Exemplar {
+                vitals.Exemplar {
                     time_unix_nano: now_ns,
                     value: .Some(.Float(0.18)),
-                    trace_id: span_ctx.trace_id,
-                    span_id: span_ctx.span_id,
+                    trace_id: span.context.trace_id,
+                    span_id: span.context.span_id,
                 },
             ],
             min: .Some(0.02),
@@ -118,20 +125,23 @@ let latency: otel_metrics.Metric = otel_metrics.Metric.histogram(
     "s",
 )
 
-let _ = exporter.export_metrics(resource, scope, [move temp, move latency])?
+let _ = tel.export_metrics([move temp, move latency])?
 ```
 
-### Direct Protobuf and JSON encoding
+### Direct Protobuf and JSON codecs
 
-Use the codecs directly when writing collectors, custom transports, or golden tests:
+Use the codecs directly for collectors, custom transports, or golden tests:
 
 ```blood
-// OTLP/Protobuf round-trip
-let wire: Vec<u8> = otel_metrics.encode_metrics_proto(resource, scope, metrics.view_of())
-let decoded: otel_metrics.ExportMetricsRequest = otel_metrics.decode_export_metrics_request(wire.view_of())?
+// Metrics Protobuf & JSON
+let m_wire: Vec<u8> = vitals.encode_metrics_proto(resource, scope, metrics.view_of())
+let m_req: vitals.ExportMetricsRequest = vitals.decode_export_metrics_request(m_wire.view_of())?
+let m_json: str = vitals.encode_metrics_json(resource, scope, metrics.view_of())
 
-// OTLP/HTTP JSON
-let json_payload: str = otel_metrics.encode_metrics_json(resource, scope, metrics.view_of())
+// Logs Protobuf & JSON
+let l_wire: Vec<u8> = vitals.encode_logs_proto(resource, scope, logs.view_of())
+let l_req: vitals.ExportLogsRequest = vitals.decode_export_logs_request(l_wire.view_of())?
+let l_json: str = vitals.encode_logs_json(resource, scope, logs.view_of())
 ```
 
 ### Testing without a network
@@ -139,51 +149,47 @@ let json_payload: str = otel_metrics.encode_metrics_json(resource, scope, metric
 Because Blood tracks capabilities explicitly (`needs { http.Client, std.sys.Clock }`), tests can swap in `http.Client.Stub` and `std.sys.Clock.Fixed` with zero sockets or wall-clock sleeps:
 
 ```blood
-test "exports gzip protobuf metrics" {
+test "exports metrics and logs with zero network" {
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics" }, 200u16, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/logs" }, 200u16, http.ClientHeaders.new(), []))
     provide {
         std.sys.Clock.Fixed,
-        http.Client.Stub(http.ClientStubConfig.empty()),
+        http.Client.Stub(move stub),
     } {
-        http.ClientStubCtrl.on_bytes(.Post, .Exact("/v1/metrics"), 200u16, [])
-        let exp = otel_metrics.OtlpHttpExporter.new(otel.OtlpHttpConfig {
-            endpoint: "http://collector.local:4318/v1/metrics",
-            protocol: .Protobuf,
-            compression: .Gzip,
-        })
-        let resp = exp.export_metrics(resource, scope, [move metric])?
-        assert resp.partial_success is .None
-        assert http.ClientStubCtrl.request_count() == 1u64
+        let tel = vitals.Telemetry.new(resource, scope)
+        let _ = tel.export_metrics([move metric])?
+        let _ = tel.export_logs([move record])?
+        assert http.ClientStubCtrl.request_count() == 2u64
     }
 }
 ```
 
 ## Environment variables
 
-`otel_metrics.config_from_env()` follows the OpenTelemetry OTLP Exporter specification. Signal-specific variables take precedence over generic ones; whitespace-only values are treated as unset.
+`vitals.TelemetryConfig.from_env()` (and per-signal `traces_config_from_env`, `metrics_config_from_env`, `logs_config_from_env`) follow the OpenTelemetry OTLP Exporter specification. Signal-specific variables take precedence over generic ones; whitespace-only values count as unset.
 
-| Metric-specific variable | Fallback variable | Default | Notes |
-| --- | --- | --- | --- |
-| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318/v1/metrics` | Generic base URL gets `/v1/metrics` appended (preserving query strings); metric-specific URL is used verbatim. |
-| `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | Accepts `http/protobuf` or `http/json` (case-insensitive). |
-| `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` | `OTEL_EXPORTER_OTLP_COMPRESSION` | `none` | Accepts `none` or `gzip` (case-insensitive). |
-| `OTEL_EXPORTER_OTLP_METRICS_HEADERS` | `OTEL_EXPORTER_OTLP_HEADERS` | `[]` | Comma-separated `k=v` pairs with percent-decoding via `otel.parse_otlp_headers_env`. |
-| `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Timeout in milliseconds (`u64`). |
+| Signal-specific variable (`<SIG>` = `TRACES`, `METRICS`, `LOGS`) | Fallback variable | Default |
+| --- | --- | --- |
+| `OTEL_EXPORTER_OTLP_<SIG>_ENDPOINT` | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318/v1/{traces,metrics,logs}` |
+| `OTEL_EXPORTER_OTLP_<SIG>_PROTOCOL` | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (`http/protobuf` or `http/json`) |
+| `OTEL_EXPORTER_OTLP_<SIG>_COMPRESSION` | `OTEL_EXPORTER_OTLP_COMPRESSION` | `none` (`none` or `gzip`) |
+| `OTEL_EXPORTER_OTLP_<SIG>_HEADERS` | `OTEL_EXPORTER_OTLP_HEADERS` | `[]` (comma-separated `k=v`, percent-decoded) |
+| `OTEL_EXPORTER_OTLP_<SIG>_TIMEOUT` | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` (milliseconds) |
+
+Generic `OTEL_EXPORTER_OTLP_ENDPOINT` automatically appends `/v1/traces`, `/v1/metrics`, or `/v1/logs` (preserving query strings); signal-specific endpoints are used verbatim. `Telemetry.from_env(scope)` also populates `resource` from `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`.
 
 ## API summary
 
 | Module | Public symbols |
 | --- | --- |
-| [`src/metric.blood`](src/metric.blood) | `DATA_POINT_FLAG_NO_RECORDED_VALUE`, `AggregationTemporality` (`.to_i32`, `.from_i32`), `NumberValue`, `Exemplar`, `NumberDataPoint` (`.int`, `.float`), `HistogramDataPoint`, `Gauge`, `Sum`, `Histogram`, `MetricData`, `Metric` (`.gauge`, `.sum`, `.histogram`), `ScopeMetrics`, `ResourceMetrics`, `ExportMetricsRequest`, `MetricsPartialSuccess`, `ExportMetricsResponse` |
-| [`src/proto.blood`](src/proto.blood) | `encode_export_metrics_request{,_into}`, `encode_metrics_proto{,_into}`, `decode_export_metrics_request`, `decode_export_metrics_response` |
-| [`src/json.blood`](src/json.blood) | `encode_export_metrics_json{,_into}`, `encode_metrics_json{,_into}`, `decode_export_metrics_response_json` |
-| [`src/http.blood`](src/http.blood) | `DEFAULT_OTLP_METRICS_ENDPOINT`, `default_config`, `normalize_metrics_endpoint`, `config_from_env`, `OtlpHttpExporter` (`.new`, `.export_request`, `.export_metrics`) |
-
-## Wire-format notes
-
-- **Protobuf field numbers & types:** Matches `opentelemetry/proto/metrics/v1/metrics.proto` and `metrics_service.proto` v1.x (`sfixed64` for `as_int`, `fixed64` for timestamps, counts, and bucket counts; packed repeated `fixed64`/`double` on encode; packed and unpacked accepted on decode).
-- **Proto3 presence:** Explicit `0` / `0.0` `oneof` and `optional` values (`as_double`, `as_int`, `HistogramDataPoint.{sum,min,max}`) are preserved on the wire; unsupported `Metric.data` variants (`ExponentialHistogram` / `Summary`, fields 10 & 11) clear prior `oneof` state per proto3 merge semantics.
-- **Retries:** Retries transient HTTP client transport/timeout errors and OTLP retryable HTTP statuses (`429`, `502`, `503`, `504`), honoring integer `Retry-After` headers capped at `max_backoff_ms`. Any `2xx` response (including `partialSuccess`) is terminal and never retried.
-- **Compatibility:** Targets Blood `0.0.19` (`toolchain: "0.0.19"`).
+| [`src/metric.blood`](src/metric.blood) | `DATA_POINT_FLAG_NO_RECORDED_VALUE`, `AggregationTemporality`, `NumberValue`, `Exemplar`, `NumberDataPoint` (`.int`, `.float`), `HistogramDataPoint`, `Gauge`, `Sum`, `Histogram`, `MetricData`, `Metric` (`.gauge`, `.sum`, `.histogram`), `ScopeMetrics`, `ResourceMetrics`, `ExportMetricsRequest`, `MetricsPartialSuccess`, `ExportMetricsResponse` |
+| [`src/metrics_proto.blood`](src/metrics_proto.blood) | `encode_export_metrics_request{,_into}`, `encode_metrics_proto{,_into}`, `decode_export_metrics_request`, `decode_export_metrics_response` |
+| [`src/metrics_json.blood`](src/metrics_json.blood) | `encode_export_metrics_json{,_into}`, `encode_metrics_json{,_into}`, `decode_export_metrics_response_json` |
+| [`src/log.blood`](src/log.blood) | `LOG_RECORD_FLAG_SAMPLED`, `SeverityNumber` (`.to_i32`, `.from_i32`, `.default_text`), `LogRecord` (`.new`, `.trace`, `.debug`, `.info`, `.warn`, `.error`, `.fatal`, `.with_span_context`), `ScopeLogs`, `ResourceLogs`, `ExportLogsRequest`, `LogsPartialSuccess`, `ExportLogsResponse` |
+| [`src/logs_proto.blood`](src/logs_proto.blood) | `encode_export_logs_request{,_into}`, `encode_logs_proto{,_into}`, `decode_export_logs_request`, `decode_export_logs_response` |
+| [`src/logs_json.blood`](src/logs_json.blood) | `encode_export_logs_json{,_into}`, `encode_logs_json{,_into}`, `decode_export_logs_response_json` |
+| [`src/http.blood`](src/http.blood) | `DEFAULT_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`, `normalize_{traces,metrics,logs}_endpoint`, `default_{traces,metrics,logs}_config`, `{traces,metrics,logs}_config_from_env`, `TelemetryConfig`, `MetricsExporter`, `LogsExporter`, `Telemetry` |
 
 ## Development
 

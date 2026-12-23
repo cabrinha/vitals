@@ -1,6 +1,6 @@
 /// Tests for OTLP Metrics v1.x data model, Protobuf/JSON codecs, environment config,
 /// and OTLP/HTTP export over `http.Client.Stub`.
-namespace otel_metrics
+namespace vitals
 
 priv fn test_env_map(pairs: [(str, str)]) -> std.sys.EnvMap {
     (try std.sys.EnvMap.from_in(.Exact, pairs)).ok() ?? std.sys.EnvMap.empty_in(.Exact)
@@ -370,7 +370,7 @@ test "otlp metrics json response decoder handles valid partialSuccess and reject
     assert_bad_metrics_json_response("{\"partialSuccess\": {\"errorMessage\": false}}")
 }
 
-test "normalize_metrics_endpoint and config_from_env follow OTel env precedence" {
+test "normalize_metrics_endpoint and metrics_config_from_env follow OTel env precedence" {
     assert normalize_metrics_endpoint("") == DEFAULT_OTLP_METRICS_ENDPOINT
     assert normalize_metrics_endpoint("http://collector:4318") == "http://collector:4318/v1/metrics"
     assert normalize_metrics_endpoint("http://collector:4318/") == "http://collector:4318/v1/metrics"
@@ -388,7 +388,7 @@ test "normalize_metrics_endpoint and config_from_env follow OTel env precedence"
             ("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "4000"),
         ]))
     } {
-        let cfg: otel.OtlpHttpConfig = config_from_env()?
+        let cfg: otel.OtlpHttpConfig = metrics_config_from_env()?
         assert cfg.endpoint == "http://example:4318/v1/metrics"
         assert cfg.protocol == .Json
         assert cfg.compression == .Gzip
@@ -403,7 +403,7 @@ test "normalize_metrics_endpoint and config_from_env follow OTel env precedence"
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://generic.example:4318"),
         ]))
     } {
-        let cfg: otel.OtlpHttpConfig = config_from_env()?
+        let cfg: otel.OtlpHttpConfig = metrics_config_from_env()?
         assert cfg.endpoint == "http://metrics.example:4318/custom"
     }
 }
@@ -426,7 +426,7 @@ test "otlp http exporter exports metrics over protobuf, gzip, json, retries 429,
         http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         http.ClientStubCtrl.on_bytes(.Post, .Exact("/v1/metrics"), 200u16, move proto_resp_bytes)
-        let exp: OtlpHttpExporter = OtlpHttpExporter.new(otel.OtlpHttpConfig {
+        let exp: MetricsExporter = MetricsExporter.new(otel.OtlpHttpConfig {
             endpoint: "http://collector.local:4318/v1/metrics",
             protocol: .Protobuf,
             compression: .Gzip,
@@ -479,7 +479,7 @@ test "otlp http exporter exports metrics over protobuf, gzip, json, retries 429,
         std.sys.Clock.Fixed,
         http.Client.Stub(move cfg_stub),
     } {
-        let exp: OtlpHttpExporter = OtlpHttpExporter.new(otel.OtlpHttpConfig {
+        let exp: MetricsExporter = MetricsExporter.new(otel.OtlpHttpConfig {
             endpoint: "http://collector.local:4318/v1/metrics",
             protocol: .Json,
             compression: .None,
@@ -506,7 +506,7 @@ test "otlp http exporter exports metrics over protobuf, gzip, json, retries 429,
         assert reqs[0u64].headers.get("Content-Encoding") == .None
 
         http.ClientStubCtrl.clear_requests()
-        let retry_exp: OtlpHttpExporter = OtlpHttpExporter.new(otel.OtlpHttpConfig {
+        let retry_exp: MetricsExporter = MetricsExporter.new(otel.OtlpHttpConfig {
             endpoint: "http://collector.local:4318/v1/metrics-retry",
             protocol: .Json,
             compression: .None,

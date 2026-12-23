@@ -1,0 +1,278 @@
+/// Tests for OTLP Logs v1.x data model, Protobuf/JSON codecs, environment config,
+/// `LogsExporter`, and unified 3-signal `Telemetry` export over `http.Client.Stub`.
+namespace vitals
+
+priv fn sample_logs_batch() -> Vec<LogRecord> {
+    let tid: otel.TraceId = otel.TraceId.from_halves(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+    let sid: otel.SpanId = otel.SpanId.from_u64(0x1122_3344_5566_7788u64)
+    let ctx: otel.SpanContext = otel.SpanContext {
+        trace_id: tid,
+        span_id: sid,
+        trace_flags: otel.TraceFlags { raw: 1u8 },
+        is_remote: false,
+        trace_state: otel.TraceState.empty(),
+    }
+
+    let info_log: LogRecord = LogRecord.info(
+        1_700_000_000_000_000_000u64,
+        "order created",
+        [
+            otel.Attribute.str("order.id", "ord-42"),
+            otel.Attribute.int("order.items", 3i64),
+        ],
+    ).with_span_context(ctx)
+
+    let event_log: LogRecord = LogRecord {
+        time_unix_nano: 1_700_000_001_000_000_000u64,
+        observed_time_unix_nano: 1_700_000_001_500_000_000u64,
+        severity_number: .Error2,
+        severity_text: "ERROR",
+        body: .Some(.Int(500i64)),
+        attributes: [otel.Attribute.bool("retryable", false)],
+        dropped_attributes_count: 2u32,
+        flags: LOG_RECORD_FLAG_SAMPLED,
+        trace_id: tid,
+        span_id: sid,
+        event_name: "db.query.failed",
+    }
+
+    let empty_body_log: LogRecord = LogRecord {
+        time_unix_nano: 1_700_000_002_000_000_000u64,
+        observed_time_unix_nano: 0u64,
+        severity_number: .Warn,
+        severity_text: "WARN",
+        body: .None,
+        attributes: [],
+        dropped_attributes_count: 0u32,
+        flags: 0u32,
+        trace_id: otel.TraceId.invalid(),
+        span_id: otel.SpanId.invalid(),
+        event_name: "",
+    }
+
+    [move info_log, move event_log, move empty_body_log]
+}
+
+priv fn assert_bad_logs_json_response(src: str) {
+    let bytes: [u8] = src
+    let r: Result<ExportLogsResponse, otel.Error> = try { decode_export_logs_response_json(bytes)? }
+    assert r is .Err(otel.Error.Encode { .. })
+}
+
+test "otlp logs protobuf round-trips severities, body types, trace context, flags, and event_name" {
+    let res: otel.Resource = sample_metrics_resource()
+    let sc: otel.Scope = sample_metrics_scope()
+    let logs: Vec<LogRecord> = sample_logs_batch()
+
+    let direct_bytes: Vec<u8> = encode_logs_proto(res, sc, logs.view_of())
+    assert direct_bytes.len() > 0u64
+
+    let req: ExportLogsRequest = ExportLogsRequest {
+        resource_logs: [
+            ResourceLogs {
+                resource: res.clone(),
+                scope_logs: [
+                    ScopeLogs {
+                        scope: sc.clone(),
+                        log_records: logs.clone(),
+                        schema_url: sc.schema_url.clone(),
+                    },
+                ],
+                schema_url: res.schema_url.clone(),
+            },
+        ],
+    }
+    let req_bytes: Vec<u8> = encode_export_logs_request(req)
+    assert direct_bytes == req_bytes
+
+    let decoded: ExportLogsRequest = decode_export_logs_request(direct_bytes.view_of())?
+    assert decoded == req
+
+    // SeverityNumber round-trips all 0..=24 enum values and clamps unknown values to Unspecified.
+    for v in 0i32..25i32 {
+        assert SeverityNumber.from_i32(v).to_i32() == v
+    }
+    assert SeverityNumber.from_i32(99i32) == .Unspecified
+}
+
+test "otlp logs protobuf response decoder handles empty, partialSuccess, and zero partialSuccess" {
+    let empty_r: ExportLogsResponse = decode_export_logs_response([])?
+    assert empty_r.partial_success is .None
+
+    let ps_w: proto.Writer = proto.Writer.new()
+    ps_w.int64(1u32, 4i64)
+    ps_w.string(2u32, "dropped oversized logs")
+    let resp_w: proto.Writer = proto.Writer.new()
+    resp_w.message(1u32, ps_w.finish().view_of())
+
+    let decoded: ExportLogsResponse = decode_export_logs_response(resp_w.finish().view_of())?
+    assert decoded.partial_success == .Some(LogsPartialSuccess {
+        rejected_log_records: 4i64,
+        error_message: "dropped oversized logs",
+    })
+
+    let zero_w: proto.Writer = proto.Writer.new()
+    zero_w.message(1u32, [])
+    let zero_resp: ExportLogsResponse = decode_export_logs_response(zero_w.finish().view_of())?
+    assert zero_resp.partial_success is .None
+}
+
+test "otlp logs json encoder and response decoder follow OTLP/JSON mapping" {
+    let res: otel.Resource = sample_metrics_resource()
+    let sc: otel.Scope = sample_metrics_scope()
+    let logs: Vec<LogRecord> = sample_logs_batch()
+
+    let json_text: str = encode_logs_json(res, sc, logs.view_of())
+    let doc: std.json.Doc = std.json.Doc.parse(json_text)?
+    let root: std.json.DocNode = doc.root()
+    let rl0: std.json.DocNode = doc_at(doc_field(root, "resourceLogs")?, 0u64)?
+    let sl0: std.json.DocNode = doc_at(doc_field(rl0, "scopeLogs")?, 0u64)?
+    let lrs: std.json.DocNode = doc_field(sl0, "logRecords")?
+    assert lrs.len() == 3u64
+
+    let lr0: std.json.DocNode = doc_at(lrs, 0u64)?
+    assert doc_field(lr0, "severityNumber")?.as_u64() == .Some(9u64)
+    assert doc_field(lr0, "severityText")?.as_str() == .Some("INFO")
+    assert doc_field(doc_field(lr0, "body")?, "stringValue")?.as_str() == .Some("order created")
+    assert doc_field(lr0, "traceId")?.as_str() == .Some("0123456789abcdeffedcba9876543210")
+    assert doc_field(lr0, "spanId")?.as_str() == .Some("1122334455667788")
+    assert doc_field(lr0, "flags")?.as_u64() == .Some(1u64)
+
+    let lr1: std.json.DocNode = doc_at(lrs, 1u64)?
+    assert doc_field(lr1, "severityNumber")?.as_u64() == .Some(18u64)
+    assert doc_field(doc_field(lr1, "body")?, "intValue")?.as_str() == .Some("500")
+    assert doc_field(lr1, "droppedAttributesCount")?.as_u64() == .Some(2u64)
+    assert doc_field(lr1, "eventName")?.as_str() == .Some("db.query.failed")
+
+    let num_r: ExportLogsResponse = decode_export_logs_response_json(
+        "{\"partialSuccess\": {\"rejectedLogRecords\": 5, \"errorMessage\": \"truncated\"}}",
+    )?
+    assert num_r.partial_success == .Some(LogsPartialSuccess {
+        rejected_log_records: 5i64,
+        error_message: "truncated",
+    })
+
+    let str_r: ExportLogsResponse = decode_export_logs_response_json(
+        "{\"partial_success\": {\"rejected_log_records\": \"8\", \"error_message\": \"limit\"}}",
+    )?
+    assert str_r.partial_success == .Some(LogsPartialSuccess {
+        rejected_log_records: 8i64,
+        error_message: "limit",
+    })
+
+    assert_bad_logs_json_response("[]")
+    assert_bad_logs_json_response("{\"partialSuccess\": {\"rejectedLogRecords\": -2}}")
+    assert_bad_logs_json_response("{\"partialSuccess\": {\"rejectedLogRecords\": \"bad\"}}")
+    assert_bad_logs_json_response("{\"partialSuccess\": {\"errorMessage\": 123}}")
+}
+
+test "normalize_logs_endpoint, logs_config_from_env, and TelemetryConfig.from_env follow OTel env precedence" {
+    assert normalize_logs_endpoint("") == DEFAULT_OTLP_LOGS_ENDPOINT
+    assert normalize_logs_endpoint("http://collector:4318") == "http://collector:4318/v1/logs"
+    assert normalize_logs_endpoint("http://collector:4318/") == "http://collector:4318/v1/logs"
+    assert normalize_logs_endpoint("http://collector:4318/v1/logs") == "http://collector:4318/v1/logs"
+    assert normalize_logs_endpoint("http://collector:4318?tenant=a") == "http://collector:4318/v1/logs?tenant=a"
+
+    provide {
+        TestEnv(test_env_map([
+            ("OTEL_SERVICE_NAME", "vitals-demo"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel.internal:4318"),
+            ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json"),
+            ("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "gzip"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer%20tok"),
+        ]))
+    } {
+        let cfg: TelemetryConfig = TelemetryConfig.from_env()?
+        assert cfg.traces.endpoint == "http://otel.internal:4318/v1/traces"
+        assert cfg.traces.protocol == .Protobuf
+        assert cfg.metrics.endpoint == "http://otel.internal:4318/v1/metrics"
+        assert cfg.metrics.compression == .Gzip
+        assert cfg.logs.endpoint == "http://otel.internal:4318/v1/logs"
+        assert cfg.logs.protocol == .Json
+        assert cfg.logs.headers == [("authorization", "Bearer tok")]
+    }
+}
+
+test "LogsExporter and unified Telemetry export spans, metrics, and logs over OTLP/HTTP" {
+    let res: otel.Resource = sample_metrics_resource()
+    let sc: otel.Scope = sample_metrics_scope()
+    let metrics: Vec<Metric> = sample_metrics_batch()
+    let logs: Vec<LogRecord> = sample_logs_batch()
+
+    let tid: otel.TraceId = otel.TraceId.from_halves(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+    let sid: otel.SpanId = otel.SpanId.from_u64(0x1122_3344_5566_7788u64)
+    let span: otel.SpanData = otel.SpanData {
+        context: otel.SpanContext {
+            trace_id: tid,
+            span_id: sid,
+            trace_flags: otel.TraceFlags { raw: 1u8 },
+            is_remote: false,
+            trace_state: otel.TraceState.empty(),
+        },
+        name: "POST /orders",
+        kind: .Server,
+        start_time_unix_nano: 1_700_000_000_000_000_000u64,
+        end_time_unix_nano: 1_700_000_000_050_000_000u64,
+        scope: sc.clone(),
+    }
+
+    let cfg_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/traces" }, 200u16, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics" }, 200u16, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.ok(
+            .Post,
+            .Exact { path: "/v1/logs" },
+            200u16,
+            http.ClientHeaders.new(),
+            std.bytes.of_str("{\"partialSuccess\":{\"rejectedLogRecords\":\"1\",\"errorMessage\":\"minor\"}}"),
+        ))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move cfg_stub),
+    } {
+        let tel: Telemetry = Telemetry.new(
+            res.clone(),
+            sc.clone(),
+            TelemetryConfig {
+                traces: otel.OtlpHttpConfig {
+                    endpoint: "http://collector.local:4318/v1/traces",
+                    protocol: .Protobuf,
+                },
+                metrics: otel.OtlpHttpConfig {
+                    endpoint: "http://collector.local:4318/v1/metrics",
+                    protocol: .Protobuf,
+                    compression: .Gzip,
+                },
+                logs: otel.OtlpHttpConfig {
+                    endpoint: "http://collector.local:4318/v1/logs",
+                    protocol: .Json,
+                },
+            },
+        )
+
+        // Empty slices do zero HTTP calls.
+        let _ = tel.export_spans([])?
+        let _ = tel.export_metrics([])?
+        let _ = tel.export_logs([])?
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let tr_resp: otel.ExportResponse = tel.export_spans([move span])?
+        assert tr_resp.partial_success is .None
+
+        let m_resp: ExportMetricsResponse = tel.export_metrics(metrics.view_of())?
+        assert m_resp.partial_success is .None
+
+        let l_resp: ExportLogsResponse = tel.export_logs(logs.view_of())?
+        assert l_resp.partial_success == .Some(LogsPartialSuccess {
+            rejected_log_records: 1i64,
+            error_message: "minor",
+        })
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0u64].headers.get("Content-Type") == .Some("application/x-protobuf")
+        assert reqs[1u64].headers.get("Content-Encoding") == .Some("gzip")
+        assert reqs[2u64].headers.get("Content-Type") == .Some("application/json")
+    }
+}

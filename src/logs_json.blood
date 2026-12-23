@@ -1,0 +1,179 @@
+/// Interoperable OTLP/HTTP JSON v1.x logs encoder and response decoder (`application/json`).
+namespace vitals
+
+priv fn json_push_log_record(mut out: std.bytes.Bytes, lr: LogRecord) {
+    out.push_byte(123u8)
+    let wrote: bool = false
+    if lr.time_unix_nano != 0u64 {
+        out.push_str("\"timeUnixNano\":\"")
+        out.push_u64(lr.time_unix_nano)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if lr.observed_time_unix_nano != 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"observedTimeUnixNano\":\"")
+        out.push_u64(lr.observed_time_unix_nano)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if !(lr.severity_number is .Unspecified) {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"severityNumber\":")
+        out.push_i64(lr.severity_number.to_i32().to_i64())
+        wrote = true
+    }
+    if lr.severity_text.len() > 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"severityText\":")
+        std.json.push_str(mut out, lr.severity_text)
+        wrote = true
+    }
+    if lr.body is .Some(v) {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"body\":")
+        json_push_any_value(mut out, v)
+        wrote = true
+    }
+    if lr.attributes.len() > 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"attributes\":")
+        json_push_attributes(mut out, lr.attributes.view_of())
+        wrote = true
+    }
+    if lr.dropped_attributes_count > 0u32 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"droppedAttributesCount\":")
+        out.push_u64(lr.dropped_attributes_count.to_u64())
+        wrote = true
+    }
+    if lr.flags != 0u32 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"flags\":")
+        out.push_u64(lr.flags.to_u64())
+        wrote = true
+    }
+    if lr.trace_id.is_valid() {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"traceId\":\"")
+        lr.trace_id.push_hex(mut out)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if lr.span_id.is_valid() {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"spanId\":\"")
+        lr.span_id.push_hex(mut out)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if lr.event_name.len() > 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"eventName\":")
+        std.json.push_str(mut out, lr.event_name)
+    }
+    out.push_byte(125u8)
+}
+
+/// Encodes `req` as OTLP/HTTP JSON into `out`.
+pub fn encode_export_logs_json_into(req: ExportLogsRequest, mut out: std.bytes.Bytes) {
+    out.push_str("{\"resourceLogs\":[")
+    for i in 0..req.resource_logs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let rl: ResourceLogs = req.resource_logs[i]
+        out.push_str("{\"resource\":")
+        json_push_resource(mut out, rl.resource)
+        out.push_str(",\"scopeLogs\":[")
+        for j in 0..rl.scope_logs.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            let sl: ScopeLogs = rl.scope_logs[j]
+            out.push_str("{\"scope\":")
+            json_push_scope(mut out, sl.scope)
+            out.push_str(",\"logRecords\":[")
+            for k in 0..sl.log_records.len() {
+                if k > 0u64 { out.push_byte(44u8) }
+                json_push_log_record(mut out, sl.log_records[k])
+            }
+            out.push_byte(93u8)
+            if sl.schema_url.len() > 0u64 {
+                out.push_str(",\"schemaUrl\":")
+                std.json.push_str(mut out, sl.schema_url)
+            }
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+        if rl.schema_url.len() > 0u64 {
+            out.push_str(",\"schemaUrl\":")
+            std.json.push_str(mut out, rl.schema_url)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+}
+
+/// Encodes `req` as an OTLP/HTTP JSON string.
+pub fn encode_export_logs_json(req: ExportLogsRequest) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    encode_export_logs_json_into(req, mut out)
+    out.into_str() ?? ""
+}
+
+/// Encodes `(resource, scope, logs)` directly into OTLP/HTTP JSON bytes inside `out`
+/// without cloning `LogRecord` items.
+pub fn encode_logs_json_into(
+    resource: otel.Resource,
+    scope: otel.Scope,
+    logs: [LogRecord],
+    mut out: std.bytes.Bytes,
+) {
+    out.reserve(128u64 + logs.len() * 192u64)
+    out.push_str("{\"resourceLogs\":[")
+    if logs.len() > 0u64 {
+        out.push_str("{\"resource\":")
+        json_push_resource(mut out, resource)
+        out.push_str(",\"scopeLogs\":[{\"scope\":")
+        json_push_scope(mut out, scope)
+        out.push_str(",\"logRecords\":[")
+        for i in 0..logs.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            json_push_log_record(mut out, logs[i])
+        }
+        out.push_byte(93u8)
+        if scope.schema_url.len() > 0u64 {
+            out.push_str(",\"schemaUrl\":")
+            std.json.push_str(mut out, scope.schema_url)
+        }
+        out.push_str("}]")
+        if resource.schema_url.len() > 0u64 {
+            out.push_str(",\"schemaUrl\":")
+            std.json.push_str(mut out, resource.schema_url)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+}
+
+/// Encodes `(resource, scope, logs)` as a standalone OTLP/HTTP JSON string.
+pub fn encode_logs_json(
+    resource: otel.Resource,
+    scope: otel.Scope,
+    logs: [LogRecord],
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_logs_json_into(resource, scope, logs, mut out)
+    out.into_str() ?? ""
+}
+
+/// Decodes an OTLP/HTTP JSON `ExportLogsServiceResponse` (including `partialSuccess`,
+/// accepting `rejectedLogRecords` as either a quoted Proto3 int64 string or a JSON integer).
+pub fn decode_export_logs_response_json(data: [u8]) -> ExportLogsResponse fails { otel.Error } {
+    match decode_partial_success_json(data, "rejectedLogRecords", "rejected_log_records")? {
+        .Some((rej, msg)) => ExportLogsResponse {
+            partial_success: .Some(LogsPartialSuccess {
+                rejected_log_records: rej,
+                error_message: move msg,
+            }),
+        },
+        .None => ExportLogsResponse {},
+    }
+}

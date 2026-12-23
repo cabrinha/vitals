@@ -1,0 +1,635 @@
+/// Shared OTLP Protobuf and JSON wire helpers for `otel.Resource`, `otel.Scope`,
+/// `otel.Attribute`, `otel.AttrValue`, IEEE-754 floats, base64, and `partialSuccess`
+/// responses used across both OTLP Metrics (`/v1/metrics`) and OTLP Logs (`/v1/logs`).
+namespace vitals
+
+// ---------------------------------------------------------------------------
+// Protobuf wire size helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn size_ld_field(field: u32, payload_len: u64) -> u64 {
+    proto.size_ld(field, payload_len)
+}
+
+@inline(always)
+priv fn size_str_if_nonempty(field: u32, s: str) -> u64 {
+    let n: u64 = s.len()
+    if n == 0u64 { 0u64 } else { size_ld_field(field, n) }
+}
+
+@inline(always)
+priv fn size_u32_if_nonzero(field: u32, v: u32) -> u64 {
+    if v == 0u32 { 0u64 } else { proto.size_tag(field) + proto.size_varint(v.to_u64()) }
+}
+
+@inline(always)
+priv fn size_enum_if_nonzero(field: u32, v: i32) -> u64 {
+    if v == 0i32 { 0u64 } else { proto.size_tag(field) + proto.size_i32(v) }
+}
+
+@inline(always)
+priv fn size_fixed64_if_nonzero(field: u32, v: u64) -> u64 {
+    if v == 0u64 { 0u64 } else { proto.size_tag(field) + 8u64 }
+}
+
+@inline(always)
+priv fn size_fixed32_if_nonzero(field: u32, v: u32) -> u64 {
+    if v == 0u32 { 0u64 } else { proto.size_tag(field) + 4u64 }
+}
+
+@inline(always)
+priv fn size_bool_if_true(field: u32, v: bool) -> u64 {
+    if v { proto.size_tag(field) + 1u64 } else { 0u64 }
+}
+
+@inline(always)
+priv fn size_packed_64(field: u32, count: u64) -> u64 {
+    if count == 0u64 { 0u64 } else { size_ld_field(field, count * 8u64) }
+}
+
+@inline
+priv fn size_any_value(v: otel.AttrValue) -> u64 {
+    match v {
+        .Str(s) => size_ld_field(1u32, s.len()),
+        .Bool(_) => 2u64,
+        .Int(n) => 1u64 + proto.size_varint(n.to_u64()),
+        .Float(_) => 9u64,
+        .Bytes(bs) => size_ld_field(7u32, bs.len()),
+        .BoolArray(_) | .IntArray(_) | .FloatArray(_) | .StrArray(_) => size_ld_field(5u32, size_array_inner(v)),
+    }
+}
+
+priv fn size_array_inner(v: otel.AttrValue) -> u64 {
+    match v {
+        .BoolArray(arr) => arr.len() * 4u64,
+        .IntArray(arr) => {
+            let inner: u64 = 0u64
+            for x in arr {
+                let av: u64 = 1u64 + proto.size_varint(x.to_u64())
+                inner += size_ld_field(1u32, av)
+            }
+            inner
+        },
+        .FloatArray(arr) => arr.len() * 11u64,
+        .StrArray(arr) => {
+            let inner: u64 = 0u64
+            for s in arr {
+                let av: u64 = size_ld_field(1u32, s.len())
+                inner += size_ld_field(1u32, av)
+            }
+            inner
+        },
+        _ => 0u64,
+    }
+}
+
+@inline
+priv fn size_key_value(a: otel.Attribute) -> u64 {
+    let av_len: u64 = size_any_value(a.value)
+    size_str_if_nonempty(1u32, a.key) + size_ld_field(2u32, av_len)
+}
+
+priv fn size_scope(sc: otel.Scope) -> u64 {
+    let n: u64 = size_str_if_nonempty(1u32, sc.name)
+        + size_str_if_nonempty(2u32, sc.version)
+        + size_u32_if_nonzero(4u32, sc.dropped_attributes_count)
+    for attr in sc.attributes {
+        n += size_ld_field(3u32, size_key_value(attr))
+    }
+    n
+}
+
+priv fn size_resource(res: otel.Resource) -> u64 {
+    let n: u64 = size_u32_if_nonzero(2u32, res.dropped_attributes_count)
+    for attr in res.attributes {
+        n += size_ld_field(1u32, size_key_value(attr))
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf forward writers
+// ---------------------------------------------------------------------------
+
+priv fn write_any_value(mut w: proto.Writer, v: otel.AttrValue) {
+    match v {
+        .Str(s) => w.present_string(1u32, s),
+        .Bool(b) => w.present_bool(2u32, b),
+        .Int(n) => w.present_int64(3u32, n),
+        .Float(f) => w.present_double(4u32, f),
+        .Bytes(bs) => w.present_bytes(7u32, bs.view_of()),
+        .BoolArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for b in arr {
+                w.write_message_header(1u32, 2u64)
+                w.present_bool(2u32, b)
+            }
+        },
+        .IntArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for x in arr {
+                let av: u64 = 1u64 + proto.size_varint(x.to_u64())
+                w.write_message_header(1u32, av)
+                w.present_int64(3u32, x)
+            }
+        },
+        .FloatArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for f in arr {
+                w.write_message_header(1u32, 9u64)
+                w.present_double(4u32, f)
+            }
+        },
+        .StrArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for s in arr {
+                let av: u64 = size_ld_field(1u32, s.len())
+                w.write_message_header(1u32, av)
+                w.present_string(1u32, s)
+            }
+        },
+    }
+}
+
+@inline
+priv fn write_key_value_field(mut w: proto.Writer, field: proto.FieldNumber, a: otel.Attribute) {
+    let key_sz: u64 = size_str_if_nonempty(1u32, a.key)
+    let av_len: u64 = size_any_value(a.value)
+    w.write_message_header(field, key_sz + size_ld_field(2u32, av_len))
+    w.string(1u32, a.key)
+    w.write_message_header(2u32, av_len)
+    write_any_value(mut w, a.value)
+}
+
+priv fn write_scope_field(mut w: proto.Writer, sc: otel.Scope) {
+    let sc_len: u64 = size_scope(sc)
+    if sc_len == 0u64 { return }
+    w.write_message_header(1u32, sc_len)
+    w.string(1u32, sc.name)
+    w.string(2u32, sc.version)
+    for attr in sc.attributes {
+        write_key_value_field(mut w, 3u32, attr)
+    }
+    w.uint32(4u32, sc.dropped_attributes_count)
+}
+
+priv fn write_resource_field(mut w: proto.Writer, res: otel.Resource) {
+    let res_len: u64 = size_resource(res)
+    if res_len == 0u64 { return }
+    w.write_message_header(1u32, res_len)
+    for attr in res.attributes {
+        write_key_value_field(mut w, 1u32, attr)
+    }
+    w.uint32(2u32, res.dropped_attributes_count)
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf decoders
+// ---------------------------------------------------------------------------
+
+priv fn merge_array_attr(
+    move prev_opt: Option<otel.AttrValue>,
+    move next: otel.AttrValue,
+) -> Option<otel.AttrValue> {
+    let next_empty: bool = match next {
+        .StrArray(a) => a.len() == 0u64,
+        .BoolArray(a) => a.len() == 0u64,
+        .IntArray(a) => a.len() == 0u64,
+        .FloatArray(a) => a.len() == 0u64,
+        _ => false,
+    }
+    match move prev_opt {
+        .Some(prev) => {
+            if next_empty {
+                match move prev {
+                    .BoolArray(a) => .Some(.BoolArray(move a)),
+                    .IntArray(a) => .Some(.IntArray(move a)),
+                    .FloatArray(a) => .Some(.FloatArray(move a)),
+                    .StrArray(a) => .Some(.StrArray(move a)),
+                    _ => .Some(move next),
+                }
+            } else {
+                match move prev {
+                    .BoolArray(a) => match move next {
+                        .BoolArray(b) => {
+                            let out: Vec<bool> = move a
+                            for x in move b { out.push(x) }
+                            .Some(.BoolArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    .IntArray(a) => match move next {
+                        .IntArray(b) => {
+                            let out: Vec<i64> = move a
+                            for x in move b { out.push(x) }
+                            .Some(.IntArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    .FloatArray(a) => match move next {
+                        .FloatArray(b) => {
+                            let out: Vec<f64> = move a
+                            for x in move b { out.push(x) }
+                            .Some(.FloatArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    .StrArray(a) => match move next {
+                        .StrArray(b) => {
+                            let out: Vec<str> = move a
+                            for x in move b { out.push(move x) }
+                            .Some(.StrArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    _ => .Some(move next),
+                }
+            }
+        },
+        .None => .Some(move next),
+    }
+}
+
+priv fn decode_any_value_into(
+    mut r: proto.Reader,
+    data: [u8],
+    move prev: Option<otel.AttrValue>,
+) -> Option<otel.AttrValue> fails { proto.Error } {
+    let out: Option<otel.AttrValue> = move prev
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => out = .Some(.Str(r.string(data, f)?)),
+            2u32 => out = .Some(.Bool(r.bool(data, f)?)),
+            3u32 => out = .Some(.Int(r.int64(data, f)?)),
+            4u32 => out = .Some(.Float(r.double(data, f)?)),
+            5u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_array_value(mut sub, data)? is .Some(arr) {
+                    out = merge_array_attr(move out, move arr)
+                } else {
+                    out = .None
+                }
+            },
+            6u32 => {
+                let _ = r.child(data, f)?
+                out = .None
+            },
+            7u32 => out = .Some(.Bytes(r.bytes(data, f)?)),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn decode_array_value(mut r: proto.Reader, data: [u8]) -> Option<otel.AttrValue> fails { proto.Error } {
+    let items: Vec<otel.AttrValue> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_any_value_into(mut sub, data, .None)? is .Some(v) {
+                    items.push(move v)
+                }
+            },
+            _ => (),
+        }
+    }
+    if items.len() == 0u64 {
+        return .Some(.StrArray([]))
+    }
+    match items[0u64] {
+        .Bool(_) => {
+            let out: Vec<bool> = Vec.with_capacity<bool>(items.len())
+            for item in items {
+                if item is .Bool(b) { out.push(b) }
+            }
+            .Some(.BoolArray(move out))
+        },
+        .Int(_) => {
+            let out: Vec<i64> = Vec.with_capacity<i64>(items.len())
+            for item in items {
+                if item is .Int(n) { out.push(n) }
+            }
+            .Some(.IntArray(move out))
+        },
+        .Float(_) => {
+            let out: Vec<f64> = Vec.with_capacity<f64>(items.len())
+            for item in items {
+                if item is .Float(fv) { out.push(fv) }
+            }
+            .Some(.FloatArray(move out))
+        },
+        .Str(_) => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            for item in items {
+                if item is .Str(s) { out.push(s.clone()) }
+            }
+            .Some(.StrArray(move out))
+        },
+        _ => .None,
+    }
+}
+
+priv fn decode_key_value(mut r: proto.Reader, data: [u8]) -> Option<otel.Attribute> fails { proto.Error } {
+    let key: str = ""
+    let val: Option<otel.AttrValue> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => key = r.string(data, f)?,
+            2u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                val = decode_any_value_into(mut sub, data, move val)?
+            },
+            _ => (),
+        }
+    }
+    match val {
+        .Some(v) => .Some(otel.Attribute { key, value: move v }),
+        .None => .None,
+    }
+}
+
+priv fn decode_scope_into(mut r: proto.Reader, data: [u8], mut sc: otel.Scope) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => sc.name = r.string(data, f)?,
+            2u32 => sc.version = r.string(data, f)?,
+            3u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    sc.attributes.push(move kv)
+                }
+            },
+            4u32 => sc.dropped_attributes_count = r.uint32(data, f)?,
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_resource_into(mut r: proto.Reader, data: [u8], mut res: otel.Resource) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    res.attributes.push(move kv)
+                }
+            },
+            2u32 => res.dropped_attributes_count = r.uint32(data, f)?,
+            _ => (),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding & partialSuccess decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn json_push_f64(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_nan() {
+        out.push_str("\"NaN\"")
+        return
+    }
+    if !x.is_finite() {
+        if x > 0.0 {
+            out.push_str("\"Infinity\"")
+        } else {
+            out.push_str("\"-Infinity\"")
+        }
+        return
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let at: u64 = 0u64
+    std.json.put_f64(mut buf, mut at, x)
+    out.push_bytes(buf[0u64..at])
+}
+
+priv fn json_push_base64(mut out: std.bytes.Bytes, raw: [u8]) {
+    let enc_len: u64 = std.enc.base64_encoded_len(raw.len(), .Standard)
+    if enc_len == 0u64 { return }
+    let base: u64 = out.len()
+    out.resize(base + enc_len, 0u8)
+    let dst: [u8] = out.slice_mut(base, base + enc_len)
+    let written: u64 = std.enc.base64_encode_into(raw, .Standard, mut dst)
+    out.truncate(base + written)
+}
+
+priv fn json_push_any_value(mut out: std.bytes.Bytes, v: otel.AttrValue) {
+    match v {
+        .Str(s) => {
+            out.push_str("{\"stringValue\":")
+            std.json.push_str(mut out, s)
+            out.push_byte(125u8)
+        },
+        .Bool(b) => {
+            if b {
+                out.push_str("{\"boolValue\":true}")
+            } else {
+                out.push_str("{\"boolValue\":false}")
+            }
+        },
+        .Int(n) => {
+            out.push_str("{\"intValue\":\"")
+            out.push_i64(n)
+            out.push_str("\"}")
+        },
+        .Float(f) => {
+            out.push_str("{\"doubleValue\":")
+            json_push_f64(mut out, f)
+            out.push_byte(125u8)
+        },
+        .Bytes(bs) => {
+            out.push_str("{\"bytesValue\":\"")
+            json_push_base64(mut out, bs.view_of())
+            out.push_str("\"}")
+        },
+        .BoolArray(arr) => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0..arr.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                if arr[i] {
+                    out.push_str("{\"boolValue\":true}")
+                } else {
+                    out.push_str("{\"boolValue\":false}")
+                }
+            }
+            out.push_str("]}}")
+        },
+        .IntArray(arr) => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0..arr.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str("{\"intValue\":\"")
+                out.push_i64(arr[i])
+                out.push_str("\"}")
+            }
+            out.push_str("]}}")
+        },
+        .FloatArray(arr) => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0..arr.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str("{\"doubleValue\":")
+                json_push_f64(mut out, arr[i])
+                out.push_byte(125u8)
+            }
+            out.push_str("]}}")
+        },
+        .StrArray(arr) => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0..arr.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str("{\"stringValue\":")
+                std.json.push_str(mut out, arr[i])
+                out.push_byte(125u8)
+            }
+            out.push_str("]}}")
+        },
+    }
+}
+
+priv fn json_push_attributes(mut out: std.bytes.Bytes, attrs: [otel.Attribute]) {
+    out.push_byte(91u8)
+    for i in 0..attrs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"key\":")
+        std.json.push_str(mut out, attrs[i].key)
+        out.push_str(",\"value\":")
+        json_push_any_value(mut out, attrs[i].value)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+}
+
+priv fn json_push_scope(mut out: std.bytes.Bytes, sc: otel.Scope) {
+    out.push_byte(123u8)
+    let wrote: bool = false
+    if sc.name.len() > 0u64 {
+        out.push_str("\"name\":")
+        std.json.push_str(mut out, sc.name)
+        wrote = true
+    }
+    if sc.version.len() > 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"version\":")
+        std.json.push_str(mut out, sc.version)
+        wrote = true
+    }
+    if sc.attributes.len() > 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"attributes\":")
+        json_push_attributes(mut out, sc.attributes.view_of())
+        wrote = true
+    }
+    if sc.dropped_attributes_count > 0u32 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"droppedAttributesCount\":")
+        out.push_u64(sc.dropped_attributes_count.to_u64())
+    }
+    out.push_byte(125u8)
+}
+
+priv fn json_push_resource(mut out: std.bytes.Bytes, res: otel.Resource) {
+    out.push_byte(123u8)
+    let wrote: bool = false
+    if res.attributes.len() > 0u64 {
+        out.push_str("\"attributes\":")
+        json_push_attributes(mut out, res.attributes.view_of())
+        wrote = true
+    }
+    if res.dropped_attributes_count > 0u32 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"droppedAttributesCount\":")
+        out.push_u64(res.dropped_attributes_count.to_u64())
+    }
+    out.push_byte(125u8)
+}
+
+/// Decodes the `partialSuccess` object shared by OTLP/HTTP JSON export responses
+/// (`ExportMetricsServiceResponse` and `ExportLogsServiceResponse`), accepting the rejected
+/// count under `camel_key` or `snake_key` as either a quoted Proto3 int64 string or a JSON integer.
+priv fn decode_partial_success_json(
+    data: [u8],
+    camel_key: str,
+    snake_key: str,
+) -> Option<(i64, str)> fails { otel.Error } {
+    if data.len() == 0u64 { return .None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(data)?
+    } catch {
+        err => fail otel.Error.Encode { detail: "invalid OTLP JSON response: ${std.text.show(err)}" },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        fail otel.Error.Encode { detail: "invalid OTLP JSON response: root must be an object" }
+    }
+    let ps_node: std.json.DocNode = match root.get("partialSuccess") {
+        .Some(n) => n,
+        .None => match root.get("partial_success") {
+            .Some(n) => n,
+            .None => return .None,
+        },
+    }
+    if ps_node.is_null() { return .None }
+    if !ps_node.is_object() {
+        fail otel.Error.Encode { detail: "invalid partialSuccess in OTLP JSON response" }
+    }
+    let rej: i64 = 0i64
+    let rej_node: Option<std.json.DocNode> = match ps_node.get(camel_key) {
+        .Some(n) => .Some(n),
+        .None => ps_node.get(snake_key),
+    }
+    if rej_node is .Some(rn) {
+        if !rn.is_null() {
+            if rn.is_number() {
+                if rn.as_u64() is .Some(v) {
+                    if v > 0x7fff_ffff_ffff_ffffu64 {
+                        fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
+                    }
+                    rej = v.to_i64()
+                } else {
+                    fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
+                }
+            } else if rn.is_str() {
+                if rn.as_str_bytes() is .Some(sb) {
+                    let at: u64 = 0u64
+                    let parsed: u64 = try {
+                        std.bytes.parse_u64(sb, 10u8, mut at)?
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => fail otel.Error.Encode {
+                            detail: "invalid $camel_key value in OTLP JSON response",
+                        },
+                    }
+                    if at != sb.len || parsed > 0x7fff_ffff_ffff_ffffu64 {
+                        fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
+                    }
+                    rej = parsed.to_i64()
+                } else {
+                    fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
+                }
+            } else {
+                fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
+            }
+        }
+    }
+    let msg: str = ""
+    let msg_node: Option<std.json.DocNode> = match ps_node.get("errorMessage") {
+        .Some(n) => .Some(n),
+        .None => ps_node.get("error_message"),
+    }
+    if msg_node is .Some(mn) {
+        if !mn.is_null() {
+            if mn.as_str() is .Some(s) {
+                msg = s
+            } else {
+                fail otel.Error.Encode { detail: "invalid errorMessage value in OTLP JSON response" }
+            }
+        }
+    }
+    if rej != 0i64 || msg.len() > 0u64 {
+        .Some((rej, move msg))
+    } else {
+        .None
+    }
+}

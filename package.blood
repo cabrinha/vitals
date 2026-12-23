@@ -1,8 +1,7 @@
-/// `otel_metrics`: pure-Blood OpenTelemetry OTLP Metrics v1.x data model,
-/// Protobuf and JSON codecs, environment configuration, and OTLP/HTTP exporter
-/// built on Blood's `otel`, `proto`, and `http` packages.
+/// `vitals`: pure-Blood OpenTelemetry suite (Traces, Metrics, and Logs) over OTLP/HTTP
+/// (Protobuf and JSON) built on Blood's `otel`, `proto`, and `http` packages.
 Package {
-    name: "otel_metrics"
+    name: "vitals"
     version: "0.1.0"
     toolchain: "0.0.19"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
