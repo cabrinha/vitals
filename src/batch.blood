@@ -485,6 +485,21 @@ pub fn Telemetry.flush_all(
     (span_stats, metric_stats, log_stats)
 }
 
+/// Flushes all queued spans, metrics, and log records in order and marks all three batchers
+/// as shut down so subsequent records are rejected. Returns `(span_stats, metric_stats, log_stats)`.
+pub fn Telemetry.shutdown_all(
+    mut tel: Telemetry,
+    mut spans: otel.BatchProcessor,
+    mut metrics: MetricBatcher,
+    mut logs: LogBatcher,
+) -> (otel.BatchStats, otel.BatchStats, otel.BatchStats) needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    let stats: (otel.BatchStats, otel.BatchStats, otel.BatchStats) = tel.flush_all(mut spans, mut metrics, mut logs)?
+    let _ = spans.shutdown()
+    let _ = metrics.shutdown()
+    let _ = logs.shutdown()
+    stats
+}
+
 /// Free-function wrapper for `Telemetry.flush_metrics`.
 pub fn flush_metrics(
     mut tel: Telemetry,

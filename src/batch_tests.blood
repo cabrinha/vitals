@@ -228,6 +228,45 @@ test "flush_metrics records export_errors when collector returns 500" {
     }
 }
 
+test "shutdown_all flushes all signals and marks all batchers shut down" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/traces" }, 200u16, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics" }, 200u16, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/logs" }, 200u16, http.ClientHeaders.new(), []))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub),
+    } {
+        let res: otel.Resource = otel.Resource.with_service_name("shutdown-svc")
+        let sc: otel.Scope = otel.Scope.new("vitals.batch", "1.0.0")
+        let tel: Telemetry = Telemetry.new(res.clone(), sc)
+
+        let spans: otel.BatchProcessor = otel.BatchProcessor.new(res.clone(), otel.BatchConfig.default())
+        let tracer: otel.Tracer = otel.Tracer.seeded(otel.TracerConfig { scope: otel.Scope.new("vitals.batch", "1.0.0") }, 7u64)
+        let s1: otel.Span = tracer.start_root("closing", 100u64)
+        let _ = spans.end_span(move s1, 200u64)
+
+        let mb: MetricBatcher = MetricBatcher.new(BatcherConfig.default())
+        let _ = mb.record(test_metric("m1", 1i64))
+
+        let lb: LogBatcher = LogBatcher.new(BatcherConfig.default())
+        let _ = lb.record(test_log("l1"))
+
+        let (ss, ms, ls): (otel.BatchStats, otel.BatchStats, otel.BatchStats) =
+            tel.shutdown_all(mut spans, mut mb, mut lb)?
+
+        assert ss.exported == 1u64
+        assert ms.exported == 1u64
+        assert ls.exported == 1u64
+        assert spans.is_shutdown()
+        assert mb.is_shutdown()
+        assert lb.is_shutdown()
+        assert !mb.record(test_metric("m2", 2i64))
+        assert !lb.record(test_log("l2"))
+    }
+}
+
 priv fn encode_export_metrics_response_for_test(rejected: i64, msg: str) -> Vec<u8> {
     let ps_w: proto.Writer = proto.Writer.new()
     ps_w.int64(1u32, rejected)

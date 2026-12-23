@@ -28,7 +28,7 @@ Blood's built-in `otel` package ships W3C tracing and `/v1/traces` export. **`vi
 No `--name` flag needed — `vitals` is a valid Blood package identifier:
 
 ```sh
-blood pkg add github:cabrinha/vitals@v0.2.0
+blood pkg add github:cabrinha/vitals@v0.2.1
 ```
 
 Or add `vitals` directly to your `package.blood` alongside `otel`:
@@ -36,7 +36,7 @@ Or add `vitals` directly to your `package.blood` alongside `otel`:
 ```blood
 deps: [
     Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Dep { name: "vitals", source: .Git { url: "https://github.com/cabrinha/vitals.git", tag: "v0.2.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "vitals", source: .Git { url: "https://github.com/cabrinha/vitals.git", tag: "v0.2.1" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
     Grant { via: ["vitals", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -134,6 +134,60 @@ let latency: vitals.Metric = vitals.Metric.histogram(
 let _ = tel.export_metrics([move temp, move latency])?
 ```
 
+### In-process `Meter` (`counter`, `histogram`, `collect`)
+
+Record observations with lightweight `Copy` instrument handles and collect a `Vec<Metric>` snapshot for export:
+
+```blood
+let meter: vitals.Meter = vitals.Meter.new(start_ns)
+let reqs: vitals.Counter = meter.counter("http.server.request.count", "Total requests", "{request}")
+let latency: vitals.HistogramInstrument = meter.histogram(
+    "http.server.request.duration",
+    vitals.default_histogram_bounds(),
+    "Request duration",
+    "s",
+)
+
+reqs.inc(mut meter, [otel.Attribute.str("http.request.method", "GET")])
+latency.record(mut meter, 0.042, [otel.Attribute.str("http.request.method", "GET")])
+
+let batch: Vec<vitals.Metric> = meter.collect(now_ns)
+let _ = tel.export_metrics(batch.view_of())?
+```
+
+### Batching and clean shutdown (`MetricBatcher`, `LogBatcher`)
+
+Queue metrics and logs with bounded FIFO queues and flush or shut down all three signals together:
+
+```blood
+let cfg: vitals.BatcherConfig = vitals.BatcherConfig.default()
+let mb: vitals.MetricBatcher = vitals.MetricBatcher.new(cfg)
+let lb: vitals.LogBatcher = vitals.LogBatcher.new(cfg)
+
+let _ = mb.record(move metric)
+let _ = lb.record(move record)
+
+// Flush all three signals and mark every batcher shut down
+let (span_stats, metric_stats, log_stats) = tel.shutdown_all(mut spans, mut mb, mut lb)?
+```
+
+### W3C trace propagation & trace-correlated logs (`http_trace`)
+
+Extract or inject W3C `traceparent` / `tracestate` headers and attach an active `otel.Span` to log records:
+
+```blood
+// Inbound request headers -> Option<otel.SpanContext>
+let parent_ctx: Option<otel.SpanContext> = vitals.extract_http_trace_context(req.headers)
+
+// Outbound request -> inject W3C traceparent/tracestate
+let out_req: http.ClientRequest = vitals.inject_http_trace_request(move out_req, span.context)?
+
+// Correlate a log record with the active span
+let entry: vitals.LogRecord = vitals.LogRecord.info(now_ns, "handled request")
+    .with_active_span(span)
+let _ = tel.export_logs([move entry])?
+```
+
 ### Direct Protobuf and JSON codecs
 
 Use the codecs directly for collectors, custom transports, or golden tests:
@@ -196,7 +250,7 @@ Generic `OTEL_EXPORTER_OTLP_ENDPOINT` automatically appends `/v1/traces`, `/v1/m
 | [`src/logs_proto.blood`](src/logs_proto.blood) | `encode_export_logs_request{,_into}`, `encode_logs_proto{,_into}`, `decode_export_logs_request`, `decode_export_logs_response` |
 | [`src/logs_json.blood`](src/logs_json.blood) | `encode_export_logs_json{,_into}`, `encode_logs_json{,_into}`, `decode_export_logs_response_json` |
 | [`src/http.blood`](src/http.blood) | `DEFAULT_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`, `normalize_{traces,metrics,logs}_endpoint`, `default_{traces,metrics,logs}_config`, `{traces,metrics,logs}_config_from_env`, `TelemetryConfig`, `MetricsExporter`, `LogsExporter`, `Telemetry` |
-| [`src/batch.blood`](src/batch.blood) | `DropPolicy`, `BatcherConfig`, `MetricBatcher`, `LogBatcher` (`record`/`push`, `take_batch_into`, `drain_all`, `shutdown`, `stats`), `flush_metrics`, `flush_logs`, `flush_all`, and `Telemetry.flush_{spans,metrics,logs,all}` |
+| [`src/batch.blood`](src/batch.blood) | `DropPolicy`, `BatcherConfig`, `MetricBatcher`, `LogBatcher` (`record`/`push`, `take_batch_into`, `drain_all`, `shutdown`, `stats`), `flush_metrics`, `flush_logs`, `flush_all`, and `Telemetry.{flush_spans,flush_metrics,flush_logs,flush_all,shutdown_all}` |
 | [`src/meter.blood`](src/meter.blood) | `default_histogram_bounds`, `Meter` (`counter`, `up_down_counter`, `gauge`, `histogram`, `collect`), `Counter` (`add`, `inc`), `UpDownCounter` (`add`, `inc`, `dec`), `GaugeInstrument` (`set`), `HistogramInstrument` (`record`) |
 | [`src/http_trace.blood`](src/http_trace.blood) | `extract_http_trace_context`, `extract_trace_context_pairs`, `inject_http_trace_headers`, `inject_http_trace_request`, `default_http_duration_bounds_ms`, `HttpClientInstruments`, `record_http_client_metrics`, `LogRecord.with_active_span`, `trace_log_record` |
 
