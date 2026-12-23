@@ -28,7 +28,7 @@ Blood's built-in `otel` package ships W3C tracing and `/v1/traces` export. **`vi
 No `--name` flag needed — `vitals` is a valid Blood package identifier:
 
 ```sh
-blood pkg add github:cabrinha/vitals@v0.2.1
+blood pkg add github:cabrinha/vitals@v0.2.3
 ```
 
 Or add `vitals` directly to your `package.blood` alongside `otel`:
@@ -36,7 +36,7 @@ Or add `vitals` directly to your `package.blood` alongside `otel`:
 ```blood
 deps: [
     Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Dep { name: "vitals", source: .Git { url: "https://github.com/cabrinha/vitals.git", tag: "v0.2.1" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "vitals", source: .Git { url: "https://github.com/cabrinha/vitals.git", tag: "v0.2.3" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
     Grant { via: ["vitals", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -65,6 +65,7 @@ let now_ns: u64 = std.sys.Clock.now()
 let _ = tel.export_spans([span])?
 
 // 2. Export a monotonic Sum counter -> /v1/metrics
+// Pass start_time_unix_nano for cumulative counters so backends compute rates accurately.
 let requests: vitals.Metric = vitals.Metric.sum(
     "http.server.request.count",
     [
@@ -75,6 +76,7 @@ let requests: vitals.Metric = vitals.Metric.sum(
                 otel.Attribute.str("http.method", "POST"),
                 otel.Attribute.int("http.status_code", 201i64),
             ],
+            start_ns,
         ),
     ],
     .Cumulative,
