@@ -60,28 +60,38 @@ priv fn json_push_exemplars(mut out: std.bytes.Bytes, exemplars: [Exemplar]) {
     out.push_byte(93u8)
 }
 
-priv fn json_push_number_data_point(mut out: std.bytes.Bytes, dp: NumberDataPoint) {
-    out.push_byte(123u8)
+priv fn json_push_dp_header(
+    mut out: std.bytes.Bytes,
+    attributes: [otel.Attribute],
+    start_time_unix_nano: u64,
+    time_unix_nano: u64,
+) -> bool {
     let wrote: bool = false
-    if dp.attributes.len() > 0u64 {
+    if attributes.len() > 0u64 {
         out.push_str("\"attributes\":")
-        json_push_attributes(mut out, dp.attributes.view_of())
+        json_push_attributes(mut out, attributes)
         wrote = true
     }
-    if dp.start_time_unix_nano != 0u64 {
+    if start_time_unix_nano != 0u64 {
         if wrote { out.push_byte(44u8) }
         out.push_str("\"startTimeUnixNano\":\"")
-        out.push_u64(dp.start_time_unix_nano)
+        out.push_u64(start_time_unix_nano)
         out.push_byte(34u8)
         wrote = true
     }
-    if dp.time_unix_nano != 0u64 {
+    if time_unix_nano != 0u64 {
         if wrote { out.push_byte(44u8) }
         out.push_str("\"timeUnixNano\":\"")
-        out.push_u64(dp.time_unix_nano)
+        out.push_u64(time_unix_nano)
         out.push_byte(34u8)
         wrote = true
     }
+    wrote
+}
+
+priv fn json_push_number_data_point(mut out: std.bytes.Bytes, dp: NumberDataPoint) {
+    out.push_byte(123u8)
+    let wrote: bool = json_push_dp_header(mut out, dp.attributes.view_of(), dp.start_time_unix_nano, dp.time_unix_nano)
     if dp.value is .Some(v) {
         if wrote { out.push_byte(44u8) }
         json_push_number_value(mut out, v)
@@ -103,26 +113,7 @@ priv fn json_push_number_data_point(mut out: std.bytes.Bytes, dp: NumberDataPoin
 
 priv fn json_push_histogram_data_point(mut out: std.bytes.Bytes, dp: HistogramDataPoint) {
     out.push_byte(123u8)
-    let wrote: bool = false
-    if dp.attributes.len() > 0u64 {
-        out.push_str("\"attributes\":")
-        json_push_attributes(mut out, dp.attributes.view_of())
-        wrote = true
-    }
-    if dp.start_time_unix_nano != 0u64 {
-        if wrote { out.push_byte(44u8) }
-        out.push_str("\"startTimeUnixNano\":\"")
-        out.push_u64(dp.start_time_unix_nano)
-        out.push_byte(34u8)
-        wrote = true
-    }
-    if dp.time_unix_nano != 0u64 {
-        if wrote { out.push_byte(44u8) }
-        out.push_str("\"timeUnixNano\":\"")
-        out.push_u64(dp.time_unix_nano)
-        out.push_byte(34u8)
-        wrote = true
-    }
+    let wrote: bool = json_push_dp_header(mut out, dp.attributes.view_of(), dp.start_time_unix_nano, dp.time_unix_nano)
     if wrote { out.push_byte(44u8) }
     out.push_str("\"count\":\"")
     out.push_u64(dp.count)
@@ -289,17 +280,7 @@ pub fn encode_metrics_json_into(
             if i > 0u64 { out.push_byte(44u8) }
             json_push_metric(mut out, metrics[i])
         }
-        out.push_byte(93u8)
-        if scope.schema_url.len() > 0u64 {
-            out.push_str(",\"schemaUrl\":")
-            std.json.push_str(mut out, scope.schema_url)
-        }
-        out.push_str("}]")
-        if resource.schema_url.len() > 0u64 {
-            out.push_str(",\"schemaUrl\":")
-            std.json.push_str(mut out, resource.schema_url)
-        }
-        out.push_byte(125u8)
+        json_push_scope_envelope_end(mut out, scope.schema_url, resource.schema_url)
     }
     out.push_str("]}")
 }

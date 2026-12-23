@@ -633,3 +633,21 @@ priv fn decode_partial_success_json(
         .None
     }
 }
+
+priv fn json_push_scope_envelope_end(
+    mut out: std.bytes.Bytes,
+    scope_schema_url: str,
+    resource_schema_url: str,
+) {
+    out.push_byte(93u8)
+    if scope_schema_url.len() > 0u64 {
+        out.push_str(",\"schemaUrl\":")
+        std.json.push_str(mut out, scope_schema_url)
+    }
+    out.push_str("}]")
+    if resource_schema_url.len() > 0u64 {
+        out.push_str(",\"schemaUrl\":")
+        std.json.push_str(mut out, resource_schema_url)
+    }
+    out.push_byte(125u8)
+}

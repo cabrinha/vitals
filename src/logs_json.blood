@@ -138,17 +138,7 @@ pub fn encode_logs_json_into(
             if i > 0u64 { out.push_byte(44u8) }
             json_push_log_record(mut out, logs[i])
         }
-        out.push_byte(93u8)
-        if scope.schema_url.len() > 0u64 {
-            out.push_str(",\"schemaUrl\":")
-            std.json.push_str(mut out, scope.schema_url)
-        }
-        out.push_str("}]")
-        if resource.schema_url.len() > 0u64 {
-            out.push_str(",\"schemaUrl\":")
-            std.json.push_str(mut out, resource.schema_url)
-        }
-        out.push_byte(125u8)
+        json_push_scope_envelope_end(mut out, scope.schema_url, resource.schema_url)
     }
     out.push_str("]}")
 }
