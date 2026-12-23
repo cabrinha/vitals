@@ -1,8 +1,14 @@
-# vitals
+<p align="center">
+  <img src="assets/logo.png" width="160" alt="vitals logo">
+</p>
 
-[![CI](https://github.com/cabrinha/vitals/actions/workflows/ci.yml/badge.svg)](https://github.com/cabrinha/vitals/actions/workflows/ci.yml)
-![Blood 0.0.19](https://img.shields.io/badge/blood-0.0.19-crimson)
-![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+<h1 align="center">vitals</h1>
+
+<p align="center">
+  <a href="https://github.com/cabrinha/vitals/actions/workflows/ci.yml"><img src="https://github.com/cabrinha/vitals/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/blood-0.0.20-crimson" alt="Blood 0.0.20">
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT">
+</p>
 
 Full-spectrum **OpenTelemetry (Traces, Metrics, and Logs)** for the [Blood](https://blood-lang.org) programming language over OTLP/HTTP (Protobuf and JSON).
 
@@ -22,7 +28,7 @@ Blood's built-in `otel` package ships W3C tracing and `/v1/traces` export. **`vi
 No `--name` flag needed — `vitals` is a valid Blood package identifier:
 
 ```sh
-blood pkg add github:cabrinha/vitals@v0.1.0
+blood pkg add github:cabrinha/vitals@v0.2.0
 ```
 
 Or add `vitals` directly to your `package.blood` alongside `otel`:
@@ -30,7 +36,7 @@ Or add `vitals` directly to your `package.blood` alongside `otel`:
 ```blood
 deps: [
     Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Dep { name: "vitals", source: .Git { url: "https://github.com/cabrinha/vitals.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "vitals", source: .Git { url: "https://github.com/cabrinha/vitals.git", tag: "v0.2.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
     Grant { via: ["vitals", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
