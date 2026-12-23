@@ -188,66 +188,67 @@ priv fn write_resource_field(mut w: proto.Writer, res: otel.Resource) {
 // Protobuf decoders
 // ---------------------------------------------------------------------------
 
-priv fn merge_array_attr(
-    move prev_opt: Option<otel.AttrValue>,
-    move next: otel.AttrValue,
-) -> Option<otel.AttrValue> {
-    let next_empty: bool = match next {
+priv fn is_empty_array_attr(v: otel.AttrValue) -> bool {
+    match v {
         .StrArray(a) => a.len() == 0u64,
         .BoolArray(a) => a.len() == 0u64,
         .IntArray(a) => a.len() == 0u64,
         .FloatArray(a) => a.len() == 0u64,
         _ => false,
     }
+}
+
+priv fn append_vec<T>(move a: Vec<T>, move b: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = move a
+    for x in move b { out.push(move x) }
+    out
+}
+
+priv fn keep_array_attr(move prev: otel.AttrValue, move next: otel.AttrValue) -> Option<otel.AttrValue> {
+    match move prev {
+        .BoolArray(a) => .Some(.BoolArray(move a)),
+        .IntArray(a) => .Some(.IntArray(move a)),
+        .FloatArray(a) => .Some(.FloatArray(move a)),
+        .StrArray(a) => .Some(.StrArray(move a)),
+        _ => .Some(move next),
+    }
+}
+
+priv fn concat_array_attr(move prev: otel.AttrValue, move next: otel.AttrValue) -> Option<otel.AttrValue> {
+    match move prev {
+        .BoolArray(a) => match move next {
+            .BoolArray(b) => .Some(.BoolArray(append_vec<bool>(move a, move b))),
+            other => .Some(move other),
+        },
+        .IntArray(a) => match move next {
+            .IntArray(b) => .Some(.IntArray(append_vec<i64>(move a, move b))),
+            other => .Some(move other),
+        },
+        .FloatArray(a) => match move next {
+            .FloatArray(b) => .Some(.FloatArray(append_vec<f64>(move a, move b))),
+            other => .Some(move other),
+        },
+        .StrArray(a) => match move next {
+            .StrArray(b) => .Some(.StrArray(append_vec<str>(move a, move b))),
+            other => .Some(move other),
+        },
+        _ => .Some(move next),
+    }
+}
+
+priv fn merge_array_attr(
+    move prev_opt: Option<otel.AttrValue>,
+    move next: otel.AttrValue,
+) -> Option<otel.AttrValue> {
     match move prev_opt {
+        .None => .Some(move next),
         .Some(prev) => {
-            if next_empty {
-                match move prev {
-                    .BoolArray(a) => .Some(.BoolArray(move a)),
-                    .IntArray(a) => .Some(.IntArray(move a)),
-                    .FloatArray(a) => .Some(.FloatArray(move a)),
-                    .StrArray(a) => .Some(.StrArray(move a)),
-                    _ => .Some(move next),
-                }
+            if is_empty_array_attr(next) {
+                keep_array_attr(move prev, move next)
             } else {
-                match move prev {
-                    .BoolArray(a) => match move next {
-                        .BoolArray(b) => {
-                            let out: Vec<bool> = move a
-                            for x in move b { out.push(x) }
-                            .Some(.BoolArray(move out))
-                        },
-                        other => .Some(move other),
-                    },
-                    .IntArray(a) => match move next {
-                        .IntArray(b) => {
-                            let out: Vec<i64> = move a
-                            for x in move b { out.push(x) }
-                            .Some(.IntArray(move out))
-                        },
-                        other => .Some(move other),
-                    },
-                    .FloatArray(a) => match move next {
-                        .FloatArray(b) => {
-                            let out: Vec<f64> = move a
-                            for x in move b { out.push(x) }
-                            .Some(.FloatArray(move out))
-                        },
-                        other => .Some(move other),
-                    },
-                    .StrArray(a) => match move next {
-                        .StrArray(b) => {
-                            let out: Vec<str> = move a
-                            for x in move b { out.push(move x) }
-                            .Some(.StrArray(move out))
-                        },
-                        other => .Some(move other),
-                    },
-                    _ => .Some(move next),
-                }
+                concat_array_attr(move prev, move next)
             }
         },
-        .None => .Some(move next),
     }
 }
 
@@ -282,19 +283,7 @@ priv fn decode_any_value_into(
     out
 }
 
-priv fn decode_array_value(mut r: proto.Reader, data: [u8]) -> Option<otel.AttrValue> fails { proto.Error } {
-    let items: Vec<otel.AttrValue> = []
-    while r.next(data)? is .Some(f) {
-        match f.number() {
-            1u32 => {
-                let sub: proto.Reader = r.child(data, f)?
-                if decode_any_value_into(mut sub, data, .None)? is .Some(v) {
-                    items.push(move v)
-                }
-            },
-            _ => (),
-        }
-    }
+priv fn collect_typed_array(items: [otel.AttrValue]) -> Option<otel.AttrValue> {
     if items.len() == 0u64 {
         return .Some(.StrArray([]))
     }
@@ -329,6 +318,19 @@ priv fn decode_array_value(mut r: proto.Reader, data: [u8]) -> Option<otel.AttrV
         },
         _ => .None,
     }
+}
+
+priv fn decode_array_value(mut r: proto.Reader, data: [u8]) -> Option<otel.AttrValue> fails { proto.Error } {
+    let items: Vec<otel.AttrValue> = []
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1u32 {
+            let sub: proto.Reader = r.child(data, f)?
+            if decode_any_value_into(mut sub, data, .None)? is .Some(v) {
+                items.push(move v)
+            }
+        }
+    }
+    collect_typed_array(items.view_of())
 }
 
 priv fn decode_key_value(mut r: proto.Reader, data: [u8]) -> Option<otel.Attribute> fails { proto.Error } {
@@ -415,6 +417,56 @@ priv fn json_push_base64(mut out: std.bytes.Bytes, raw: [u8]) {
     out.truncate(base + written)
 }
 
+priv fn json_push_array_sep(mut out: std.bytes.Bytes, i: u64) {
+    if i > 0u64 { out.push_byte(44u8) }
+}
+
+priv fn json_push_bool_value(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("{\"boolValue\":true}")
+    } else {
+        out.push_str("{\"boolValue\":false}")
+    }
+}
+
+priv fn json_push_array_value(mut out: std.bytes.Bytes, v: otel.AttrValue) {
+    out.push_str("{\"arrayValue\":{\"values\":[")
+    match v {
+        .BoolArray(arr) => {
+            for i in 0..arr.len() {
+                json_push_array_sep(mut out, i)
+                json_push_bool_value(mut out, arr[i])
+            }
+        },
+        .IntArray(arr) => {
+            for i in 0..arr.len() {
+                json_push_array_sep(mut out, i)
+                out.push_str("{\"intValue\":\"")
+                out.push_i64(arr[i])
+                out.push_str("\"}")
+            }
+        },
+        .FloatArray(arr) => {
+            for i in 0..arr.len() {
+                json_push_array_sep(mut out, i)
+                out.push_str("{\"doubleValue\":")
+                json_push_f64(mut out, arr[i])
+                out.push_byte(125u8)
+            }
+        },
+        .StrArray(arr) => {
+            for i in 0..arr.len() {
+                json_push_array_sep(mut out, i)
+                out.push_str("{\"stringValue\":")
+                std.json.push_str(mut out, arr[i])
+                out.push_byte(125u8)
+            }
+        },
+        _ => (),
+    }
+    out.push_str("]}}")
+}
+
 priv fn json_push_any_value(mut out: std.bytes.Bytes, v: otel.AttrValue) {
     match v {
         .Str(s) => {
@@ -422,13 +474,7 @@ priv fn json_push_any_value(mut out: std.bytes.Bytes, v: otel.AttrValue) {
             std.json.push_str(mut out, s)
             out.push_byte(125u8)
         },
-        .Bool(b) => {
-            if b {
-                out.push_str("{\"boolValue\":true}")
-            } else {
-                out.push_str("{\"boolValue\":false}")
-            }
-        },
+        .Bool(b) => json_push_bool_value(mut out, b),
         .Int(n) => {
             out.push_str("{\"intValue\":\"")
             out.push_i64(n)
@@ -444,47 +490,8 @@ priv fn json_push_any_value(mut out: std.bytes.Bytes, v: otel.AttrValue) {
             json_push_base64(mut out, bs.view_of())
             out.push_str("\"}")
         },
-        .BoolArray(arr) => {
-            out.push_str("{\"arrayValue\":{\"values\":[")
-            for i in 0..arr.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                if arr[i] {
-                    out.push_str("{\"boolValue\":true}")
-                } else {
-                    out.push_str("{\"boolValue\":false}")
-                }
-            }
-            out.push_str("]}}")
-        },
-        .IntArray(arr) => {
-            out.push_str("{\"arrayValue\":{\"values\":[")
-            for i in 0..arr.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                out.push_str("{\"intValue\":\"")
-                out.push_i64(arr[i])
-                out.push_str("\"}")
-            }
-            out.push_str("]}}")
-        },
-        .FloatArray(arr) => {
-            out.push_str("{\"arrayValue\":{\"values\":[")
-            for i in 0..arr.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                out.push_str("{\"doubleValue\":")
-                json_push_f64(mut out, arr[i])
-                out.push_byte(125u8)
-            }
-            out.push_str("]}}")
-        },
-        .StrArray(arr) => {
-            out.push_str("{\"arrayValue\":{\"values\":[")
-            for i in 0..arr.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                out.push_str("{\"stringValue\":")
-                std.json.push_str(mut out, arr[i])
-                out.push_byte(125u8)
-            }
-            out.push_str("]}}")
+        .BoolArray(_) | .IntArray(_) | .FloatArray(_) | .StrArray(_) => {
+            json_push_array_value(mut out, v)
         },
     }
 }
@@ -546,6 +553,60 @@ priv fn json_push_resource(mut out: std.bytes.Bytes, res: otel.Resource) {
     out.push_byte(125u8)
 }
 
+priv fn json_get_either(
+    node: std.json.DocNode,
+    camel: str,
+    snake: str,
+) -> Option<std.json.DocNode> {
+    match node.get(camel) {
+        .Some(n) => .Some(n),
+        .None => node.get(snake),
+    }
+}
+
+priv fn decode_partial_success_count(
+    ps_node: std.json.DocNode,
+    camel_key: str,
+    snake_key: str,
+) -> i64 fails { otel.Error } {
+    let rn: std.json.DocNode = match json_get_either(ps_node, camel_key, snake_key) {
+        .Some(n) => n,
+        .None => return 0i64,
+    }
+    if rn.is_null() { return 0i64 }
+    let invalid_msg: str = "invalid $camel_key value in OTLP JSON response"
+    if rn.is_number() {
+        let v: u64 = rn.as_u64() ?? fail otel.Error.Encode { detail: invalid_msg }
+        if v > 0x7fff_ffff_ffff_ffffu64 {
+            fail otel.Error.Encode { detail: invalid_msg }
+        }
+        return v.to_i64()
+    }
+    if rn.is_str() {
+        let sb: [u8] = rn.as_str_bytes() ?? fail otel.Error.Encode { detail: invalid_msg }
+        let at: u64 = 0u64
+        let parsed: u64 = try {
+            std.bytes.parse_u64(sb, 10u8, mut at)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail otel.Error.Encode { detail: invalid_msg },
+        }
+        if at != sb.len || parsed > 0x7fff_ffff_ffff_ffffu64 {
+            fail otel.Error.Encode { detail: invalid_msg }
+        }
+        return parsed.to_i64()
+    }
+    fail otel.Error.Encode { detail: invalid_msg }
+}
+
+priv fn decode_partial_success_str(ps_node: std.json.DocNode) -> str fails { otel.Error } {
+    let mn: std.json.DocNode = match json_get_either(ps_node, "errorMessage", "error_message") {
+        .Some(n) => n,
+        .None => return "",
+    }
+    if mn.is_null() { return "" }
+    mn.as_str() ?? fail otel.Error.Encode { detail: "invalid errorMessage value in OTLP JSON response" }
+}
+
 /// Decodes the `partialSuccess` object shared by OTLP/HTTP JSON export responses
 /// (`ExportMetricsServiceResponse` and `ExportLogsServiceResponse`), accepting the rejected
 /// count under `camel_key` or `snake_key` as either a quoted Proto3 int64 string or a JSON integer.
@@ -564,69 +625,16 @@ priv fn decode_partial_success_json(
     if !root.is_object() {
         fail otel.Error.Encode { detail: "invalid OTLP JSON response: root must be an object" }
     }
-    let ps_node: std.json.DocNode = match root.get("partialSuccess") {
+    let ps_node: std.json.DocNode = match json_get_either(root, "partialSuccess", "partial_success") {
         .Some(n) => n,
-        .None => match root.get("partial_success") {
-            .Some(n) => n,
-            .None => return .None,
-        },
+        .None => return .None,
     }
     if ps_node.is_null() { return .None }
     if !ps_node.is_object() {
         fail otel.Error.Encode { detail: "invalid partialSuccess in OTLP JSON response" }
     }
-    let rej: i64 = 0i64
-    let rej_node: Option<std.json.DocNode> = match ps_node.get(camel_key) {
-        .Some(n) => .Some(n),
-        .None => ps_node.get(snake_key),
-    }
-    if rej_node is .Some(rn) {
-        if !rn.is_null() {
-            if rn.is_number() {
-                if rn.as_u64() is .Some(v) {
-                    if v > 0x7fff_ffff_ffff_ffffu64 {
-                        fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
-                    }
-                    rej = v.to_i64()
-                } else {
-                    fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
-                }
-            } else if rn.is_str() {
-                if rn.as_str_bytes() is .Some(sb) {
-                    let at: u64 = 0u64
-                    let parsed: u64 = try {
-                        std.bytes.parse_u64(sb, 10u8, mut at)?
-                    } catch {
-                        std.Malformed { .. } | std.Overflow { .. } => fail otel.Error.Encode {
-                            detail: "invalid $camel_key value in OTLP JSON response",
-                        },
-                    }
-                    if at != sb.len || parsed > 0x7fff_ffff_ffff_ffffu64 {
-                        fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
-                    }
-                    rej = parsed.to_i64()
-                } else {
-                    fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
-                }
-            } else {
-                fail otel.Error.Encode { detail: "invalid $camel_key value in OTLP JSON response" }
-            }
-        }
-    }
-    let msg: str = ""
-    let msg_node: Option<std.json.DocNode> = match ps_node.get("errorMessage") {
-        .Some(n) => .Some(n),
-        .None => ps_node.get("error_message"),
-    }
-    if msg_node is .Some(mn) {
-        if !mn.is_null() {
-            if mn.as_str() is .Some(s) {
-                msg = s
-            } else {
-                fail otel.Error.Encode { detail: "invalid errorMessage value in OTLP JSON response" }
-            }
-        }
-    }
+    let rej: i64 = decode_partial_success_count(ps_node, camel_key, snake_key)?
+    let msg: str = decode_partial_success_str(ps_node)?
     if rej != 0i64 || msg.len() > 0u64 {
         .Some((rej, move msg))
     } else {

@@ -276,3 +276,87 @@ test "LogsExporter and unified Telemetry export spans, metrics, and logs over OT
         assert reqs[2u64].headers.get("Content-Type") == .Some("application/json")
     }
 }
+
+priv fn assert_nonempty_bytes_body(req: http.ClientRequest) {
+    match req.body {
+        .Bytes { data } => assert data.len() > 0u64,
+        _ => assert false,
+    }
+}
+
+test "Telemetry round-trips all three signals over both http/protobuf and http/json" {
+    let res: otel.Resource = sample_metrics_resource()
+    let sc: otel.Scope = sample_metrics_scope()
+    let metrics: Vec<Metric> = sample_metrics_batch()
+    let logs: Vec<LogRecord> = sample_logs_batch()
+
+    let tid: otel.TraceId = otel.TraceId.from_halves(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+    let sid: otel.SpanId = otel.SpanId.from_u64(0x1122_3344_5566_7788u64)
+    let span: otel.SpanData = otel.SpanData {
+        context: otel.SpanContext {
+            trace_id: tid,
+            span_id: sid,
+            trace_flags: otel.TraceFlags { raw: 1u8 },
+            is_remote: false,
+            trace_state: otel.TraceState.empty(),
+        },
+        name: "GET /health",
+        kind: .Server,
+        start_time_unix_nano: 1_700_000_000_000_000_000u64,
+        end_time_unix_nano: 1_700_000_000_010_000_000u64,
+        scope: sc.clone(),
+    }
+
+    let protocols: [otel.OtlpProtocol; 2] = [.Protobuf, .Json]
+    let want_cts: [str; 2] = ["application/x-protobuf", "application/json"]
+
+    for i in 0..2 {
+        let proto_kind: otel.OtlpProtocol = protocols[i]
+        let want_ct: str = want_cts[i]
+        let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/traces" }, 200u16, http.ClientHeaders.new(), []))
+            .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics" }, 200u16, http.ClientHeaders.new(), []))
+            .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/logs" }, 200u16, http.ClientHeaders.new(), []))
+
+        provide {
+            std.sys.Clock.Fixed,
+            http.Client.Stub(move stub),
+        } {
+            let tel: Telemetry = Telemetry.new(
+                res.clone(),
+                sc.clone(),
+                TelemetryConfig {
+                    traces: otel.OtlpHttpConfig {
+                        endpoint: "http://collector.local:4318/v1/traces",
+                        protocol: proto_kind,
+                    },
+                    metrics: otel.OtlpHttpConfig {
+                        endpoint: "http://collector.local:4318/v1/metrics",
+                        protocol: proto_kind,
+                    },
+                    logs: otel.OtlpHttpConfig {
+                        endpoint: "http://collector.local:4318/v1/logs",
+                        protocol: proto_kind,
+                    },
+                },
+            )
+
+            let tr_resp: otel.ExportResponse = tel.export_spans([span.clone()])?
+            assert tr_resp.partial_success is .None
+            let m_resp: ExportMetricsResponse = tel.export_metrics(metrics.view_of())?
+            assert m_resp.partial_success is .None
+            let l_resp: ExportLogsResponse = tel.export_logs(logs.view_of())?
+            assert l_resp.partial_success is .None
+
+            let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert reqs.len() == 3u64
+            assert reqs[0u64].url == "http://collector.local:4318/v1/traces"
+            assert reqs[1u64].url == "http://collector.local:4318/v1/metrics"
+            assert reqs[2u64].url == "http://collector.local:4318/v1/logs"
+            for r in reqs {
+                assert r.headers.get("Content-Type") == .Some(want_ct.clone())
+                assert_nonempty_bytes_body(r)
+            }
+        }
+    }
+}

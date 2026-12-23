@@ -1,74 +1,70 @@
 /// Interoperable OTLP/HTTP JSON v1.x logs encoder and response decoder (`application/json`).
 namespace vitals
 
+priv fn json_push_comma(mut out: std.bytes.Bytes, mut wrote: bool) {
+    if wrote { out.push_byte(44u8) }
+    wrote = true
+}
+
 priv fn json_push_log_record(mut out: std.bytes.Bytes, lr: LogRecord) {
     out.push_byte(123u8)
     let wrote: bool = false
     if lr.time_unix_nano != 0u64 {
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"timeUnixNano\":\"")
         out.push_u64(lr.time_unix_nano)
         out.push_byte(34u8)
-        wrote = true
     }
     if lr.observed_time_unix_nano != 0u64 {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"observedTimeUnixNano\":\"")
         out.push_u64(lr.observed_time_unix_nano)
         out.push_byte(34u8)
-        wrote = true
     }
     if !(lr.severity_number is .Unspecified) {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"severityNumber\":")
         out.push_i64(lr.severity_number.to_i32().to_i64())
-        wrote = true
     }
     if lr.severity_text.len() > 0u64 {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"severityText\":")
         std.json.push_str(mut out, lr.severity_text)
-        wrote = true
     }
     if lr.body is .Some(v) {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"body\":")
         json_push_any_value(mut out, v)
-        wrote = true
     }
     if lr.attributes.len() > 0u64 {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"attributes\":")
         json_push_attributes(mut out, lr.attributes.view_of())
-        wrote = true
     }
     if lr.dropped_attributes_count > 0u32 {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"droppedAttributesCount\":")
         out.push_u64(lr.dropped_attributes_count.to_u64())
-        wrote = true
     }
     if lr.flags != 0u32 {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"flags\":")
         out.push_u64(lr.flags.to_u64())
-        wrote = true
     }
     if lr.trace_id.is_valid() {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"traceId\":\"")
         lr.trace_id.push_hex(mut out)
         out.push_byte(34u8)
-        wrote = true
     }
     if lr.span_id.is_valid() {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"spanId\":\"")
         lr.span_id.push_hex(mut out)
         out.push_byte(34u8)
-        wrote = true
     }
     if lr.event_name.len() > 0u64 {
-        if wrote { out.push_byte(44u8) }
+        json_push_comma(mut out, mut wrote)
         out.push_str("\"eventName\":")
         std.json.push_str(mut out, lr.event_name)
     }

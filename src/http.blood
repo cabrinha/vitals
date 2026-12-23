@@ -298,6 +298,30 @@ priv fn retry_sleep_duration(ms: u64) -> std.time.Duration {
     std.time.nanos(ms.saturating_mul(1_000_000u64))
 }
 
+priv fn clone_bytes_vec(src: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(src.len())
+    v.push_bytes(src)
+    v
+}
+
+priv fn retry_delay_ms(resp: http.ClientResponse, backoff_ms: u64, max_backoff_ms: u64) -> u64 {
+    match resp.headers.get("Retry-After") {
+        .Some(ra) => parse_retry_after_ms(ra, max_backoff_ms) ?? backoff_ms,
+        .None => backoff_ms,
+    }
+}
+
+priv fn sleep_and_next_backoff(wait_ms: u64, backoff_ms: u64, max_backoff_ms: u64) -> u64 needs { std.sys.Clock } {
+    if wait_ms > 0u64 {
+        std.sys.Clock.sleep(retry_sleep_duration(wait_ms))
+    }
+    std.num.min<u64>(backoff_ms.saturating_mul(2u64), max_backoff_ms)
+}
+
+priv fn fail_otlp_http(move detail: str, status: u16, retryable: bool) fails { otel.Error } {
+    fail otel.Error.Http { detail: move detail, status, retryable }
+}
+
 priv fn send_otlp_bytes(
     config: otel.OtlpHttpConfig,
     encode_buf: std.bytes.Bytes,
@@ -320,17 +344,8 @@ priv fn send_otlp_bytes(
             config.max_response_bytes,
         )?
         let body_copy: Vec<u8> = match config.compression {
-            .Gzip => {
-                let v: Vec<u8> = Vec.with_capacity_u8(gzip_buf.len())
-                v.push_bytes(gzip_buf.view_of())
-                v
-            },
-            .None => {
-                let src: [u8] = encode_buf.view_of()
-                let v: Vec<u8> = Vec.with_capacity_u8(src.len())
-                v.push_bytes(src)
-                v
-            },
+            .Gzip => clone_bytes_vec(gzip_buf.view_of()),
+            .None => clone_bytes_vec(encode_buf.view_of()),
         }
         let req: http.ClientRequest = req1.with_bytes_body(move body_copy)
 
@@ -344,36 +359,19 @@ priv fn send_otlp_bytes(
                 }
                 let retryable: bool = otel.is_otlp_retryable_status(resp.status)
                 if !retryable || attempt >= config.max_retries {
-                    fail otel.Error.Http {
-                        detail: "OTLP HTTP collector returned status ${resp.status}",
-                        status: resp.status,
-                        retryable,
-                    }
+                    fail_otlp_http("OTLP HTTP collector returned status ${resp.status}", resp.status, retryable)?
                 }
-                let wait_ms: u64 = match resp.headers.get("Retry-After") {
-                    .Some(ra) => parse_retry_after_ms(ra, config.max_backoff_ms) ?? backoff_ms,
-                    .None => backoff_ms,
-                }
-                if wait_ms > 0u64 {
-                    std.sys.Clock.sleep(retry_sleep_duration(wait_ms))
-                }
-                backoff_ms = std.num.min<u64>(backoff_ms.saturating_mul(2u64), config.max_backoff_ms)
+                let wait_ms: u64 = retry_delay_ms(resp, backoff_ms, config.max_backoff_ms)
+                backoff_ms = sleep_and_next_backoff(wait_ms, backoff_ms, config.max_backoff_ms)
                 attempt += 1u32
             },
             .Err(err) => {
                 let retryable: bool = is_otlp_retryable_client_error(err)
                 let status: u16 = err.status() ?? 0u16
                 if !retryable || attempt >= config.max_retries {
-                    fail otel.Error.Http {
-                        detail: "OTLP HTTP request failed",
-                        status,
-                        retryable,
-                    }
+                    fail_otlp_http("OTLP HTTP request failed", status, retryable)?
                 }
-                if backoff_ms > 0u64 {
-                    std.sys.Clock.sleep(retry_sleep_duration(backoff_ms))
-                }
-                backoff_ms = std.num.min<u64>(backoff_ms.saturating_mul(2u64), config.max_backoff_ms)
+                backoff_ms = sleep_and_next_backoff(backoff_ms, backoff_ms, config.max_backoff_ms)
                 attempt += 1u32
             },
         }
