@@ -13,8 +13,31 @@ Reuses `otel.Resource`, `otel.Scope`, `otel.Attribute`, `otel.TraceId`, `otel.Sp
 
 ## Install
 
+Run `blood pkg add` to print the required `Dep` and `Grant` entries for your `package.blood`, then run `blood pkg lock`:
+
 ```sh
-blood pkg add github:cabrinha/blood-otel@v0.1.0
+blood pkg add github:cabrinha/blood-otel@v0.1.0 --name otel_metrics
+```
+
+Or add directly to `package.blood` (alongside `otel`):
+
+```blood
+deps: [
+    Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "otel_metrics", source: .Git { url: "https://github.com/cabrinha/blood-otel.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+]
+grants: [
+    Grant { via: ["otel_metrics", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["otel_metrics", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["otel_metrics", "http", "tls"], caps: [.Fs] }
+    Grant { via: ["otel_metrics", "http", "tls.io"], caps: [.Fs, .Net] }
+]
+```
+
+Then lock and fetch dependencies:
+
+```sh
+blood pkg lock
 ```
 
 ## Quick start
