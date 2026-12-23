@@ -1,0 +1,522 @@
+/// Tests for OTLP Metrics v1.x data model, Protobuf/JSON codecs, environment config,
+/// and OTLP/HTTP export over `http.Client.Stub`.
+namespace otel_metrics
+
+priv fn test_env_map(pairs: [(str, str)]) -> std.sys.EnvMap {
+    (try std.sys.EnvMap.from_in(.Exact, pairs)).ok() ?? std.sys.EnvMap.empty_in(.Exact)
+}
+
+priv layer TestEnv(move map: std.sys.EnvMap): std.sys.Env {
+    fn var(name: str) -> Option<str> { map.get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { map.get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { map.entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+priv fn sample_metrics_resource() -> otel.Resource {
+    otel.Resource {
+        attributes: [
+            otel.Attribute.str("service.name", "billing-api"),
+            otel.Attribute.int("service.instance.id", 7i64),
+        ],
+        schema_url: "https://opentelemetry.io/schemas/1.26.0",
+        dropped_attributes_count: 1u32,
+    }
+}
+
+priv fn sample_metrics_scope() -> otel.Scope {
+    otel.Scope {
+        name: "billing.http",
+        version: "2.1.0",
+        schema_url: "https://opentelemetry.io/schemas/1.26.0",
+        attributes: [otel.Attribute.bool("otel.internal", false)],
+        dropped_attributes_count: 0u32,
+    }
+}
+
+priv fn sample_metrics_batch() -> Vec<Metric> {
+    let tid: otel.TraceId = otel.TraceId.from_halves(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+    let sid: otel.SpanId = otel.SpanId.from_u64(0x1122_3344_5566_7788u64)
+
+    let gauge: Metric = Metric {
+        name: "system.temperature",
+        description: "CPU temperature",
+        unit: "Cel",
+        data: .Gauge(Gauge {
+            data_points: [
+                NumberDataPoint.float(
+                    1_700_000_000_000_000_000u64,
+                    0.0,
+                    [otel.Attribute.str("core", "0")],
+                    1_699_999_990_000_000_000u64,
+                ),
+                NumberDataPoint {
+                    attributes: [otel.Attribute.str("core", "1")],
+                    start_time_unix_nano: 0u64,
+                    time_unix_nano: 1_700_000_000_000_000_000u64,
+                    value: .Some(.Int(-42i64)),
+                    exemplars: [
+                        Exemplar {
+                            filtered_attributes: [otel.Attribute.str("host", "node-1")],
+                            time_unix_nano: 1_700_000_000_000_000_000u64,
+                            value: .Some(.Int(0i64)),
+                            span_id: sid,
+                            trace_id: tid,
+                        },
+                    ],
+                    flags: 0u32,
+                },
+                NumberDataPoint {
+                    attributes: [],
+                    start_time_unix_nano: 0u64,
+                    time_unix_nano: 1_700_000_001_000_000_000u64,
+                    value: .None,
+                    exemplars: [],
+                    flags: DATA_POINT_FLAG_NO_RECORDED_VALUE,
+                },
+            ],
+        }),
+        metadata: [otel.Attribute.str("prometheus.type", "gauge")],
+    }
+
+    let sum: Metric = Metric.sum(
+        "http.server.requests",
+        [
+            NumberDataPoint.int(
+                1_700_000_005_000_000_000u64,
+                1234i64,
+                [otel.Attribute.str("http.method", "POST"), otel.Attribute.int("http.status_code", 201i64)],
+                1_700_000_000_000_000_000u64,
+            ),
+            NumberDataPoint.int(
+                1_700_000_005_000_000_000u64,
+                0i64,
+                [otel.Attribute.str("http.method", "DELETE")],
+                1_700_000_000_000_000_000u64,
+            ),
+        ],
+        .Delta,
+        true,
+        "Total HTTP requests",
+        "{request}",
+    )
+
+    let hist: Metric = Metric.histogram(
+        "http.server.duration",
+        [
+            HistogramDataPoint {
+                attributes: [otel.Attribute.str("route", "/orders")],
+                start_time_unix_nano: 1_700_000_000_000_000_000u64,
+                time_unix_nano: 1_700_000_005_000_000_000u64,
+                count: 5u64,
+                sum: .Some(0.0),
+                bucket_counts: [1u64, 2u64, 1u64, 1u64],
+                explicit_bounds: [0.05, 0.25, 1.0],
+                exemplars: [
+                    Exemplar {
+                        filtered_attributes: [],
+                        time_unix_nano: 1_700_000_003_000_000_000u64,
+                        value: .Some(.Float(0.18)),
+                        span_id: sid,
+                        trace_id: tid,
+                    },
+                ],
+                flags: 0u32,
+                min: .Some(0.0),
+                max: .Some(1.4),
+            },
+            HistogramDataPoint {
+                attributes: [],
+                start_time_unix_nano: 0u64,
+                time_unix_nano: 1_700_000_006_000_000_000u64,
+                count: 0u64,
+                sum: .None,
+                bucket_counts: [],
+                explicit_bounds: [],
+                exemplars: [],
+                flags: DATA_POINT_FLAG_NO_RECORDED_VALUE,
+                min: .None,
+                max: .None,
+            },
+        ],
+        .Cumulative,
+        "Request latency",
+        "s",
+    )
+
+    let empty_gauge: Metric = Metric.gauge("empty.gauge", [])
+
+    [move gauge, move sum, move hist, move empty_gauge]
+}
+
+priv fn assert_bad_metrics_json_response(src: str) {
+    let bytes: [u8] = src
+    let r: Result<ExportMetricsResponse, otel.Error> = try { decode_export_metrics_response_json(bytes)? }
+    assert r is .Err(otel.Error.Encode { .. })
+}
+
+test "otlp metrics protobuf round-trips gauge, sum, histogram, exemplars, and proto3 oneof defaults" {
+    let res: otel.Resource = sample_metrics_resource()
+    let sc: otel.Scope = sample_metrics_scope()
+    let metrics: Vec<Metric> = sample_metrics_batch()
+
+    let direct_bytes: Vec<u8> = encode_metrics_proto(res, sc, metrics.view_of())
+    assert direct_bytes.len() > 0u64
+
+    let req: ExportMetricsRequest = ExportMetricsRequest {
+        resource_metrics: [
+            ResourceMetrics {
+                resource: res.clone(),
+                scope_metrics: [
+                    ScopeMetrics {
+                        scope: sc.clone(),
+                        metrics: metrics.clone(),
+                        schema_url: sc.schema_url.clone(),
+                    },
+                ],
+                schema_url: res.schema_url.clone(),
+            },
+        ],
+    }
+    let req_bytes: Vec<u8> = encode_export_metrics_request(req)
+    assert direct_bytes == req_bytes
+
+    let decoded: ExportMetricsRequest = decode_export_metrics_request(direct_bytes.view_of())?
+    assert decoded == req
+}
+
+test "otlp metrics protobuf decoder accepts unpacked repeated fixed64/double and clears overwritten oneof" {
+    let dp_w: proto.Writer = proto.Writer.new()
+    dp_w.fixed64(3u32, 100u64)
+    dp_w.fixed64(4u32, 3u64)
+    dp_w.present_fixed64(6u32, 1u64)
+    dp_w.present_fixed64(6u32, 2u64)
+    dp_w.present_double(7u32, 0.5)
+    let dp_bytes: Vec<u8> = dp_w.finish()
+
+    let h_w: proto.Writer = proto.Writer.new()
+    h_w.message(1u32, dp_bytes.view_of())
+    h_w.enum_i32(2u32, 2i32)
+    let h_bytes: Vec<u8> = h_w.finish()
+
+    let m1_w: proto.Writer = proto.Writer.new()
+    m1_w.string(1u32, "unpacked.hist")
+    m1_w.message(9u32, h_bytes.view_of())
+    let m1_bytes: Vec<u8> = m1_w.finish()
+
+    let m2_w: proto.Writer = proto.Writer.new()
+    m2_w.string(1u32, "cleared.oneof")
+    m2_w.message(5u32, [])
+    m2_w.message(11u32, [])
+    let m2_bytes: Vec<u8> = m2_w.finish()
+
+    let sm_w: proto.Writer = proto.Writer.new()
+    sm_w.message(2u32, m1_bytes.view_of())
+    sm_w.message(2u32, m2_bytes.view_of())
+    let sm_bytes: Vec<u8> = sm_w.finish()
+
+    let rm_w: proto.Writer = proto.Writer.new()
+    rm_w.message(2u32, sm_bytes.view_of())
+    let rm_bytes: Vec<u8> = rm_w.finish()
+
+    let req_w: proto.Writer = proto.Writer.new()
+    req_w.message(1u32, rm_bytes.view_of())
+    let wire: Vec<u8> = req_w.finish()
+
+    let decoded: ExportMetricsRequest = decode_export_metrics_request(wire.view_of())?
+    assert decoded.resource_metrics.len() == 1u64
+    let ms: [Metric] = decoded.resource_metrics[0u64].scope_metrics[0u64].metrics.view_of()
+    assert ms.len() == 2u64
+    assert ms[0u64].name == "unpacked.hist"
+    match ms[0u64].data {
+        .Histogram(h) => {
+            assert h.aggregation_temporality == .Cumulative
+            assert h.data_points.len() == 1u64
+            assert h.data_points[0u64].bucket_counts == [1u64, 2u64]
+            assert h.data_points[0u64].explicit_bounds == [0.5]
+        },
+        _ => assert false,
+    }
+    assert ms[1u64].name == "cleared.oneof"
+    assert ms[1u64].data is .Empty
+}
+
+test "otlp metrics protobuf response decoder handles empty, partialSuccess, and zero partialSuccess" {
+    let empty_r: ExportMetricsResponse = decode_export_metrics_response([])?
+    assert empty_r.partial_success is .None
+
+    let ps_w: proto.Writer = proto.Writer.new()
+    ps_w.int64(1u32, 9i64)
+    ps_w.string(2u32, "dropped invalid points")
+    let ps_bytes: Vec<u8> = ps_w.finish()
+    let resp_w: proto.Writer = proto.Writer.new()
+    resp_w.message(1u32, ps_bytes.view_of())
+    let wire: Vec<u8> = resp_w.finish()
+
+    let decoded: ExportMetricsResponse = decode_export_metrics_response(wire.view_of())?
+    assert decoded.partial_success == .Some(MetricsPartialSuccess {
+        rejected_data_points: 9i64,
+        error_message: "dropped invalid points",
+    })
+
+    let zero_w: proto.Writer = proto.Writer.new()
+    zero_w.message(1u32, [])
+    let zero_resp: ExportMetricsResponse = decode_export_metrics_response(zero_w.finish().view_of())?
+    assert zero_resp.partial_success is .None
+}
+
+priv fn doc_field(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { std.NotFound } {
+    match n.get(key) {
+        .Some(v) => v,
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn doc_at(n: std.json.DocNode, i: u64) -> std.json.DocNode from { n } fails { std.NotFound } {
+    match n.at(i) {
+        .Some(v) => v,
+        .None => fail std.NotFound {},
+    }
+}
+
+test "otlp metrics json encoder emits valid OTLP/JSON mapping including special doubles" {
+    let res: otel.Resource = sample_metrics_resource()
+    let sc: otel.Scope = sample_metrics_scope()
+    let metrics: Vec<Metric> = sample_metrics_batch()
+
+    let json_text: str = encode_metrics_json(res, sc, metrics.view_of())
+    let doc: std.json.Doc = std.json.Doc.parse(json_text)?
+    let root: std.json.DocNode = doc.root()
+    let rm0: std.json.DocNode = doc_at(doc_field(root, "resourceMetrics")?, 0u64)?
+    assert doc_field(rm0, "schemaUrl")?.as_str() == .Some("https://opentelemetry.io/schemas/1.26.0")
+    let sm0: std.json.DocNode = doc_at(doc_field(rm0, "scopeMetrics")?, 0u64)?
+    assert doc_field(doc_field(sm0, "scope")?, "name")?.as_str() == .Some("billing.http")
+    let ms: std.json.DocNode = doc_field(sm0, "metrics")?
+    assert ms.len() == 4u64
+
+    // Gauge
+    let m0: std.json.DocNode = doc_at(ms, 0u64)?
+    assert doc_field(m0, "name")?.as_str() == .Some("system.temperature")
+    assert doc_field(m0, "unit")?.as_str() == .Some("Cel")
+    let gdps: std.json.DocNode = doc_field(doc_field(m0, "gauge")?, "dataPoints")?
+    assert doc_field(doc_at(gdps, 0u64)?, "asDouble")?.as_f64() == .Some(0.0)
+    assert doc_field(doc_at(gdps, 1u64)?, "asInt")?.as_str() == .Some("-42")
+    let ex0: std.json.DocNode = doc_at(doc_field(doc_at(gdps, 1u64)?, "exemplars")?, 0u64)?
+    assert doc_field(ex0, "traceId")?.as_str() == .Some("0123456789abcdeffedcba9876543210")
+    assert doc_field(ex0, "spanId")?.as_str() == .Some("1122334455667788")
+    assert doc_field(ex0, "asInt")?.as_str() == .Some("0")
+    assert doc_field(doc_at(gdps, 2u64)?, "flags")?.as_u64() == .Some(1u64)
+
+    // Sum
+    let m1: std.json.DocNode = doc_at(ms, 1u64)?
+    let sum_node: std.json.DocNode = doc_field(m1, "sum")?
+    assert doc_field(sum_node, "aggregationTemporality")?.as_u64() == .Some(1u64)
+    assert doc_field(sum_node, "isMonotonic")?.as_bool() == .Some(true)
+    assert doc_field(doc_at(doc_field(sum_node, "dataPoints")?, 0u64)?, "asInt")?.as_str() == .Some("1234")
+
+    // Histogram
+    let m2: std.json.DocNode = doc_at(ms, 2u64)?
+    let hdp0: std.json.DocNode = doc_at(doc_field(doc_field(m2, "histogram")?, "dataPoints")?, 0u64)?
+    assert doc_field(hdp0, "count")?.as_str() == .Some("5")
+    assert doc_field(hdp0, "sum")?.as_f64() == .Some(0.0)
+    assert doc_field(hdp0, "min")?.as_f64() == .Some(0.0)
+    assert doc_field(hdp0, "max")?.as_f64() == .Some(1.4)
+    assert doc_at(doc_field(hdp0, "bucketCounts")?, 1u64)?.as_str() == .Some("2")
+    assert doc_at(doc_field(hdp0, "explicitBounds")?, 2u64)?.as_f64() == .Some(1.0)
+
+    // Special IEEE-754 doubles (NaN / +Inf / -Inf) encode as quoted strings per Proto3 JSON.
+    let special: Metric = Metric.gauge("special.floats", [
+        NumberDataPoint.float(1u64, std.f64.NAN),
+        NumberDataPoint.float(2u64, std.f64.INFINITY),
+        NumberDataPoint.float(3u64, -std.f64.INFINITY),
+    ])
+    let sp_json: str = encode_metrics_json(otel.Resource.empty(), otel.Scope {}, [move special])
+    let sp_doc: std.json.Doc = std.json.Doc.parse(sp_json)?
+    let sp_rm0: std.json.DocNode = doc_at(doc_field(sp_doc.root(), "resourceMetrics")?, 0u64)?
+    let sp_sm0: std.json.DocNode = doc_at(doc_field(sp_rm0, "scopeMetrics")?, 0u64)?
+    let sp_m0: std.json.DocNode = doc_at(doc_field(sp_sm0, "metrics")?, 0u64)?
+    let sp_dps: std.json.DocNode = doc_field(doc_field(sp_m0, "gauge")?, "dataPoints")?
+    assert doc_field(doc_at(sp_dps, 0u64)?, "asDouble")?.as_str() == .Some("NaN")
+    assert doc_field(doc_at(sp_dps, 1u64)?, "asDouble")?.as_str() == .Some("Infinity")
+    assert doc_field(doc_at(sp_dps, 2u64)?, "asDouble")?.as_str() == .Some("-Infinity")
+}
+
+test "otlp metrics json response decoder handles valid partialSuccess and rejects bad types" {
+    let empty_r: ExportMetricsResponse = decode_export_metrics_response_json("{}")?
+    assert empty_r.partial_success is .None
+
+    let num_r: ExportMetricsResponse = decode_export_metrics_response_json(
+        "{\"partialSuccess\": {\"rejectedDataPoints\": 7, \"errorMessage\": \"bad\"}}",
+    )?
+    assert num_r.partial_success == .Some(MetricsPartialSuccess {
+        rejected_data_points: 7i64,
+        error_message: "bad",
+    })
+
+    let str_r: ExportMetricsResponse = decode_export_metrics_response_json(
+        "{\"partial_success\": {\"rejected_data_points\": \"12\", \"error_message\": \"warn\"}}",
+    )?
+    assert str_r.partial_success == .Some(MetricsPartialSuccess {
+        rejected_data_points: 12i64,
+        error_message: "warn",
+    })
+
+    assert_bad_metrics_json_response("[]")
+    assert_bad_metrics_json_response("{\"partialSuccess\": 123}")
+    assert_bad_metrics_json_response("{\"partialSuccess\": {\"rejectedDataPoints\": -1}}")
+    assert_bad_metrics_json_response("{\"partialSuccess\": {\"rejectedDataPoints\": \"abc\"}}")
+    assert_bad_metrics_json_response("{\"partialSuccess\": {\"errorMessage\": false}}")
+}
+
+test "normalize_metrics_endpoint and config_from_env follow OTel env precedence" {
+    assert normalize_metrics_endpoint("") == DEFAULT_OTLP_METRICS_ENDPOINT
+    assert normalize_metrics_endpoint("http://collector:4318") == "http://collector:4318/v1/metrics"
+    assert normalize_metrics_endpoint("http://collector:4318/") == "http://collector:4318/v1/metrics"
+    assert normalize_metrics_endpoint("http://collector:4318/v1/metrics") == "http://collector:4318/v1/metrics"
+    assert normalize_metrics_endpoint("http://collector:4318?k=1") == "http://collector:4318/v1/metrics?k=1"
+
+    provide {
+        TestEnv(test_env_map([
+            ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "  \t "),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://example:4318"),
+            ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/json"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "gzip"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=secret"),
+            ("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "4000"),
+        ]))
+    } {
+        let cfg: otel.OtlpHttpConfig = config_from_env()?
+        assert cfg.endpoint == "http://example:4318/v1/metrics"
+        assert cfg.protocol == .Json
+        assert cfg.compression == .Gzip
+        assert cfg.timeout_ms == 4000u64
+        assert cfg.headers.len() == 1u64
+        assert cfg.headers[0u64] == ("x-api-key", "secret")
+    }
+
+    provide {
+        TestEnv(test_env_map([
+            ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://metrics.example:4318/custom"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://generic.example:4318"),
+        ]))
+    } {
+        let cfg: otel.OtlpHttpConfig = config_from_env()?
+        assert cfg.endpoint == "http://metrics.example:4318/custom"
+    }
+}
+
+test "otlp http exporter exports metrics over protobuf, gzip, json, retries 429, and decodes partialSuccess" {
+    let res: otel.Resource = sample_metrics_resource()
+    let sc: otel.Scope = sample_metrics_scope()
+    let metrics: Vec<Metric> = sample_metrics_batch()
+
+    // 1. Protobuf + gzip + partialSuccess response
+    let ps_w: proto.Writer = proto.Writer.new()
+    ps_w.int64(1u32, 2i64)
+    ps_w.string(2u32, "partial")
+    let resp_w: proto.Writer = proto.Writer.new()
+    resp_w.message(1u32, ps_w.finish().view_of())
+    let proto_resp_bytes: Vec<u8> = resp_w.finish()
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_bytes(.Post, .Exact("/v1/metrics"), 200u16, move proto_resp_bytes)
+        let exp: OtlpHttpExporter = OtlpHttpExporter.new(otel.OtlpHttpConfig {
+            endpoint: "http://collector.local:4318/v1/metrics",
+            protocol: .Protobuf,
+            compression: .Gzip,
+        })
+
+        // Empty slice performs zero HTTP calls
+        let empty_resp: ExportMetricsResponse = exp.export_metrics(res, sc, [])?
+        assert empty_resp.partial_success is .None
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let got: ExportMetricsResponse = exp.export_metrics(res, sc, metrics.view_of())?
+        assert got.partial_success == .Some(MetricsPartialSuccess {
+            rejected_data_points: 2i64,
+            error_message: "partial",
+        })
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Content-Type") == .Some("application/x-protobuf")
+        assert reqs[0u64].headers.get("Content-Encoding") == .Some("gzip")
+        match reqs[0u64].body {
+            .Bytes { data } => {
+                let raw: Vec<u8> = std.compress.gzip.decompress(data.view_of(), 1_048_576u64)?
+                let dec: ExportMetricsRequest = decode_export_metrics_request(raw.view_of())?
+                assert dec.resource_metrics.len() == 1u64
+                assert dec.resource_metrics[0u64].scope_metrics[0u64].metrics == metrics
+            },
+            _ => assert false,
+        }
+    }
+
+    // 2. JSON + partialSuccess JSON response + 429 retry exhaustion with Retry-After
+    let h429: http.ClientHeaders = http.ClientHeaders.new()
+    h429.set("Retry-After", "0")?
+    let cfg_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(
+            .Post,
+            .Exact { path: "/v1/metrics" },
+            200u16,
+            http.ClientHeaders.new(),
+            std.bytes.of_str("{\"partialSuccess\":{\"rejectedDataPoints\":\"3\",\"errorMessage\":\"rate\"}}"),
+        ))
+        .with_route(http.StubRoute.ok(
+            .Post,
+            .Exact { path: "/v1/metrics-retry" },
+            429u16,
+            move h429,
+            [],
+        ))
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move cfg_stub),
+    } {
+        let exp: OtlpHttpExporter = OtlpHttpExporter.new(otel.OtlpHttpConfig {
+            endpoint: "http://collector.local:4318/v1/metrics",
+            protocol: .Json,
+            compression: .None,
+            initial_backoff_ms: 0u64,
+            max_retries: 2u32,
+        })
+        let req: ExportMetricsRequest = ExportMetricsRequest {
+            resource_metrics: [
+                ResourceMetrics {
+                    resource: res.clone(),
+                    scope_metrics: [ScopeMetrics { scope: sc.clone(), metrics: metrics.clone(), schema_url: "" }],
+                    schema_url: "",
+                },
+            ],
+        }
+        let got: ExportMetricsResponse = exp.export_request(req)?
+        assert got.partial_success == .Some(MetricsPartialSuccess {
+            rejected_data_points: 3i64,
+            error_message: "rate",
+        })
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Content-Type") == .Some("application/json")
+        assert reqs[0u64].headers.get("Content-Encoding") == .None
+
+        http.ClientStubCtrl.clear_requests()
+        let retry_exp: OtlpHttpExporter = OtlpHttpExporter.new(otel.OtlpHttpConfig {
+            endpoint: "http://collector.local:4318/v1/metrics-retry",
+            protocol: .Json,
+            compression: .None,
+            initial_backoff_ms: 0u64,
+            max_retries: 2u32,
+        })
+        let retry_res: Result<ExportMetricsResponse, otel.Error> = try {
+            retry_exp.export_metrics(res, sc, metrics.view_of())?
+        }
+        assert retry_res is .Err(otel.Error.Http { status: 429u16, retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}

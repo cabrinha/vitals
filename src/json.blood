@@ -1,0 +1,567 @@
+/// Interoperable OTLP/HTTP JSON v1.x metrics encoder and response decoder (`application/json`).
+/// Follows the OpenTelemetry OTLP JSON Protobuf mapping: lowerCamelCase keys, lowercase hex
+/// `traceId`/`spanId`, quoted decimal `fixed64`/`sfixed64`/`int64` strings, standard base64
+/// `bytesValue`, and IEEE-754 special double strings (`"NaN"`, `"Infinity"`, `"-Infinity"`).
+namespace otel_metrics
+
+priv fn json_push_f64(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_nan() {
+        out.push_str("\"NaN\"")
+        return
+    }
+    if !x.is_finite() {
+        if x > 0.0 {
+            out.push_str("\"Infinity\"")
+        } else {
+            out.push_str("\"-Infinity\"")
+        }
+        return
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let at: u64 = 0u64
+    std.json.put_f64(mut buf, mut at, x)
+    out.push_bytes(buf[0u64..at])
+}
+
+priv fn json_push_base64(mut out: std.bytes.Bytes, raw: [u8]) {
+    let enc_len: u64 = std.enc.base64_encoded_len(raw.len(), .Standard)
+    if enc_len == 0u64 { return }
+    let base: u64 = out.len()
+    out.resize(base + enc_len, 0u8)
+    let dst: [u8] = out.slice_mut(base, base + enc_len)
+    let written: u64 = std.enc.base64_encode_into(raw, .Standard, mut dst)
+    out.truncate(base + written)
+}
+
+priv fn json_push_any_value(mut out: std.bytes.Bytes, v: otel.AttrValue) {
+    match v {
+        .Str(s) => {
+            out.push_str("{\"stringValue\":")
+            std.json.push_str(mut out, s)
+            out.push_byte(125u8)
+        },
+        .Bool(b) => {
+            if b {
+                out.push_str("{\"boolValue\":true}")
+            } else {
+                out.push_str("{\"boolValue\":false}")
+            }
+        },
+        .Int(n) => {
+            out.push_str("{\"intValue\":\"")
+            out.push_i64(n)
+            out.push_str("\"}")
+        },
+        .Float(f) => {
+            out.push_str("{\"doubleValue\":")
+            json_push_f64(mut out, f)
+            out.push_byte(125u8)
+        },
+        .Bytes(bs) => {
+            out.push_str("{\"bytesValue\":\"")
+            json_push_base64(mut out, bs.view_of())
+            out.push_str("\"}")
+        },
+        .BoolArray(arr) => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0..arr.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                if arr[i] {
+                    out.push_str("{\"boolValue\":true}")
+                } else {
+                    out.push_str("{\"boolValue\":false}")
+                }
+            }
+            out.push_str("]}}")
+        },
+        .IntArray(arr) => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0..arr.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str("{\"intValue\":\"")
+                out.push_i64(arr[i])
+                out.push_str("\"}")
+            }
+            out.push_str("]}}")
+        },
+        .FloatArray(arr) => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0..arr.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str("{\"doubleValue\":")
+                json_push_f64(mut out, arr[i])
+                out.push_byte(125u8)
+            }
+            out.push_str("]}}")
+        },
+        .StrArray(arr) => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0..arr.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str("{\"stringValue\":")
+                std.json.push_str(mut out, arr[i])
+                out.push_byte(125u8)
+            }
+            out.push_str("]}}")
+        },
+    }
+}
+
+priv fn json_push_attributes(mut out: std.bytes.Bytes, attrs: [otel.Attribute]) {
+    out.push_byte(91u8)
+    for i in 0..attrs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"key\":")
+        std.json.push_str(mut out, attrs[i].key)
+        out.push_str(",\"value\":")
+        json_push_any_value(mut out, attrs[i].value)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+}
+
+priv fn json_push_scope(mut out: std.bytes.Bytes, sc: otel.Scope) {
+    out.push_byte(123u8)
+    let wrote: bool = false
+    if sc.name.len() > 0u64 {
+        out.push_str("\"name\":")
+        std.json.push_str(mut out, sc.name)
+        wrote = true
+    }
+    if sc.version.len() > 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"version\":")
+        std.json.push_str(mut out, sc.version)
+        wrote = true
+    }
+    if sc.attributes.len() > 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"attributes\":")
+        json_push_attributes(mut out, sc.attributes.view_of())
+        wrote = true
+    }
+    if sc.dropped_attributes_count > 0u32 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"droppedAttributesCount\":")
+        out.push_u64(sc.dropped_attributes_count.to_u64())
+    }
+    out.push_byte(125u8)
+}
+
+priv fn json_push_resource(mut out: std.bytes.Bytes, res: otel.Resource) {
+    out.push_byte(123u8)
+    let wrote: bool = false
+    if res.attributes.len() > 0u64 {
+        out.push_str("\"attributes\":")
+        json_push_attributes(mut out, res.attributes.view_of())
+        wrote = true
+    }
+    if res.dropped_attributes_count > 0u32 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"droppedAttributesCount\":")
+        out.push_u64(res.dropped_attributes_count.to_u64())
+    }
+    out.push_byte(125u8)
+}
+
+priv fn json_push_number_value(mut out: std.bytes.Bytes, v: NumberValue) {
+    match v {
+        .Float(f) => {
+            out.push_str("\"asDouble\":")
+            json_push_f64(mut out, f)
+        },
+        .Int(n) => {
+            out.push_str("\"asInt\":\"")
+            out.push_i64(n)
+            out.push_byte(34u8)
+        },
+    }
+}
+
+priv fn json_push_exemplar(mut out: std.bytes.Bytes, ex: Exemplar) {
+    out.push_byte(123u8)
+    let wrote: bool = false
+    if ex.filtered_attributes.len() > 0u64 {
+        out.push_str("\"filteredAttributes\":")
+        json_push_attributes(mut out, ex.filtered_attributes.view_of())
+        wrote = true
+    }
+    if ex.time_unix_nano != 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"timeUnixNano\":\"")
+        out.push_u64(ex.time_unix_nano)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if ex.value is .Some(v) {
+        if wrote { out.push_byte(44u8) }
+        json_push_number_value(mut out, v)
+        wrote = true
+    }
+    if ex.span_id.is_valid() {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"spanId\":\"")
+        ex.span_id.push_hex(mut out)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if ex.trace_id.is_valid() {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"traceId\":\"")
+        ex.trace_id.push_hex(mut out)
+        out.push_byte(34u8)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn json_push_exemplars(mut out: std.bytes.Bytes, exemplars: [Exemplar]) {
+    out.push_byte(91u8)
+    for i in 0..exemplars.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        json_push_exemplar(mut out, exemplars[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn json_push_number_data_point(mut out: std.bytes.Bytes, dp: NumberDataPoint) {
+    out.push_byte(123u8)
+    let wrote: bool = false
+    if dp.attributes.len() > 0u64 {
+        out.push_str("\"attributes\":")
+        json_push_attributes(mut out, dp.attributes.view_of())
+        wrote = true
+    }
+    if dp.start_time_unix_nano != 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"startTimeUnixNano\":\"")
+        out.push_u64(dp.start_time_unix_nano)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if dp.time_unix_nano != 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"timeUnixNano\":\"")
+        out.push_u64(dp.time_unix_nano)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if dp.value is .Some(v) {
+        if wrote { out.push_byte(44u8) }
+        json_push_number_value(mut out, v)
+        wrote = true
+    }
+    if dp.exemplars.len() > 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"exemplars\":")
+        json_push_exemplars(mut out, dp.exemplars.view_of())
+        wrote = true
+    }
+    if dp.flags != 0u32 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"flags\":")
+        out.push_u64(dp.flags.to_u64())
+    }
+    out.push_byte(125u8)
+}
+
+priv fn json_push_histogram_data_point(mut out: std.bytes.Bytes, dp: HistogramDataPoint) {
+    out.push_byte(123u8)
+    let wrote: bool = false
+    if dp.attributes.len() > 0u64 {
+        out.push_str("\"attributes\":")
+        json_push_attributes(mut out, dp.attributes.view_of())
+        wrote = true
+    }
+    if dp.start_time_unix_nano != 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"startTimeUnixNano\":\"")
+        out.push_u64(dp.start_time_unix_nano)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if dp.time_unix_nano != 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"timeUnixNano\":\"")
+        out.push_u64(dp.time_unix_nano)
+        out.push_byte(34u8)
+        wrote = true
+    }
+    if wrote { out.push_byte(44u8) }
+    out.push_str("\"count\":\"")
+    out.push_u64(dp.count)
+    out.push_byte(34u8)
+    if dp.sum is .Some(s) {
+        out.push_str(",\"sum\":")
+        json_push_f64(mut out, s)
+    }
+    if dp.bucket_counts.len() > 0u64 {
+        out.push_str(",\"bucketCounts\":[")
+        for i in 0..dp.bucket_counts.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_byte(34u8)
+            out.push_u64(dp.bucket_counts[i])
+            out.push_byte(34u8)
+        }
+        out.push_byte(93u8)
+    }
+    if dp.explicit_bounds.len() > 0u64 {
+        out.push_str(",\"explicitBounds\":[")
+        for i in 0..dp.explicit_bounds.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            json_push_f64(mut out, dp.explicit_bounds[i])
+        }
+        out.push_byte(93u8)
+    }
+    if dp.exemplars.len() > 0u64 {
+        out.push_str(",\"exemplars\":")
+        json_push_exemplars(mut out, dp.exemplars.view_of())
+    }
+    if dp.flags != 0u32 {
+        out.push_str(",\"flags\":")
+        out.push_u64(dp.flags.to_u64())
+    }
+    if dp.min is .Some(lo) {
+        out.push_str(",\"min\":")
+        json_push_f64(mut out, lo)
+    }
+    if dp.max is .Some(hi) {
+        out.push_str(",\"max\":")
+        json_push_f64(mut out, hi)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn json_push_metric(mut out: std.bytes.Bytes, m: Metric) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, m.name)
+    if m.description.len() > 0u64 {
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, m.description)
+    }
+    if m.unit.len() > 0u64 {
+        out.push_str(",\"unit\":")
+        std.json.push_str(mut out, m.unit)
+    }
+    match m.data {
+        .Empty => (),
+        .Gauge(g) => {
+            out.push_str(",\"gauge\":{\"dataPoints\":[")
+            for i in 0..g.data_points.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                json_push_number_data_point(mut out, g.data_points[i])
+            }
+            out.push_str("]}")
+        },
+        .Sum(s) => {
+            out.push_str(",\"sum\":{\"dataPoints\":[")
+            for i in 0..s.data_points.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                json_push_number_data_point(mut out, s.data_points[i])
+            }
+            out.push_byte(93u8)
+            if !(s.aggregation_temporality is .Unspecified) {
+                out.push_str(",\"aggregationTemporality\":")
+                out.push_i64(s.aggregation_temporality.to_i32().to_i64())
+            }
+            if s.is_monotonic {
+                out.push_str(",\"isMonotonic\":true")
+            }
+            out.push_byte(125u8)
+        },
+        .Histogram(h) => {
+            out.push_str(",\"histogram\":{\"dataPoints\":[")
+            for i in 0..h.data_points.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                json_push_histogram_data_point(mut out, h.data_points[i])
+            }
+            out.push_byte(93u8)
+            if !(h.aggregation_temporality is .Unspecified) {
+                out.push_str(",\"aggregationTemporality\":")
+                out.push_i64(h.aggregation_temporality.to_i32().to_i64())
+            }
+            out.push_byte(125u8)
+        },
+    }
+    if m.metadata.len() > 0u64 {
+        out.push_str(",\"metadata\":")
+        json_push_attributes(mut out, m.metadata.view_of())
+    }
+    out.push_byte(125u8)
+}
+
+/// Encodes `req` as OTLP/HTTP JSON into `out`.
+pub fn encode_export_metrics_json_into(req: ExportMetricsRequest, mut out: std.bytes.Bytes) {
+    out.push_str("{\"resourceMetrics\":[")
+    for i in 0..req.resource_metrics.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let rm: ResourceMetrics = req.resource_metrics[i]
+        out.push_str("{\"resource\":")
+        json_push_resource(mut out, rm.resource)
+        out.push_str(",\"scopeMetrics\":[")
+        for j in 0..rm.scope_metrics.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            let sm: ScopeMetrics = rm.scope_metrics[j]
+            out.push_str("{\"scope\":")
+            json_push_scope(mut out, sm.scope)
+            out.push_str(",\"metrics\":[")
+            for k in 0..sm.metrics.len() {
+                if k > 0u64 { out.push_byte(44u8) }
+                json_push_metric(mut out, sm.metrics[k])
+            }
+            out.push_byte(93u8)
+            if sm.schema_url.len() > 0u64 {
+                out.push_str(",\"schemaUrl\":")
+                std.json.push_str(mut out, sm.schema_url)
+            }
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+        if rm.schema_url.len() > 0u64 {
+            out.push_str(",\"schemaUrl\":")
+            std.json.push_str(mut out, rm.schema_url)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+}
+
+/// Encodes `req` as an OTLP/HTTP JSON string.
+pub fn encode_export_metrics_json(req: ExportMetricsRequest) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    encode_export_metrics_json_into(req, mut out)
+    out.into_str() ?? ""
+}
+
+/// Encodes `(resource, scope, metrics)` directly into OTLP/HTTP JSON bytes inside `out`
+/// without cloning `Metric` items.
+pub fn encode_metrics_json_into(
+    resource: otel.Resource,
+    scope: otel.Scope,
+    metrics: [Metric],
+    mut out: std.bytes.Bytes,
+) {
+    out.reserve(128u64 + metrics.len() * 192u64)
+    out.push_str("{\"resourceMetrics\":[")
+    if metrics.len() > 0u64 {
+        out.push_str("{\"resource\":")
+        json_push_resource(mut out, resource)
+        out.push_str(",\"scopeMetrics\":[{\"scope\":")
+        json_push_scope(mut out, scope)
+        out.push_str(",\"metrics\":[")
+        for i in 0..metrics.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            json_push_metric(mut out, metrics[i])
+        }
+        out.push_byte(93u8)
+        if scope.schema_url.len() > 0u64 {
+            out.push_str(",\"schemaUrl\":")
+            std.json.push_str(mut out, scope.schema_url)
+        }
+        out.push_str("}]")
+        if resource.schema_url.len() > 0u64 {
+            out.push_str(",\"schemaUrl\":")
+            std.json.push_str(mut out, resource.schema_url)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+}
+
+/// Encodes `(resource, scope, metrics)` as a standalone OTLP/HTTP JSON string.
+pub fn encode_metrics_json(
+    resource: otel.Resource,
+    scope: otel.Scope,
+    metrics: [Metric],
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_metrics_json_into(resource, scope, metrics, mut out)
+    out.into_str() ?? ""
+}
+
+/// Decodes an OTLP/HTTP JSON `ExportMetricsServiceResponse` (including `partialSuccess`,
+/// accepting `rejectedDataPoints` as either a quoted Proto3 int64 string or a JSON integer).
+pub fn decode_export_metrics_response_json(data: [u8]) -> ExportMetricsResponse fails { otel.Error } {
+    if data.len() == 0u64 { return ExportMetricsResponse {} }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(data)?
+    } catch {
+        err => fail otel.Error.Encode { detail: "invalid OTLP JSON response: ${std.text.show(err)}" },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        fail otel.Error.Encode { detail: "invalid OTLP JSON response: root must be an object" }
+    }
+    let ps_node: std.json.DocNode = match root.get("partialSuccess") {
+        .Some(n) => n,
+        .None => match root.get("partial_success") {
+            .Some(n) => n,
+            .None => return ExportMetricsResponse {},
+        },
+    }
+    if ps_node.is_null() { return ExportMetricsResponse {} }
+    if !ps_node.is_object() {
+        fail otel.Error.Encode { detail: "invalid partialSuccess in OTLP JSON response" }
+    }
+    let rej: i64 = 0i64
+    let rej_node: Option<std.json.DocNode> = match ps_node.get("rejectedDataPoints") {
+        .Some(n) => .Some(n),
+        .None => ps_node.get("rejected_data_points"),
+    }
+    if rej_node is .Some(rn) {
+        if !rn.is_null() {
+            if rn.is_number() {
+                if rn.as_u64() is .Some(v) {
+                    if v > 0x7fff_ffff_ffff_ffffu64 {
+                        fail otel.Error.Encode { detail: "invalid rejectedDataPoints value in OTLP JSON response" }
+                    }
+                    rej = v.to_i64()
+                } else {
+                    fail otel.Error.Encode { detail: "invalid rejectedDataPoints value in OTLP JSON response" }
+                }
+            } else if rn.is_str() {
+                if rn.as_str_bytes() is .Some(sb) {
+                    let at: u64 = 0u64
+                    let parsed: u64 = try {
+                        std.bytes.parse_u64(sb, 10u8, mut at)?
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => fail otel.Error.Encode {
+                            detail: "invalid rejectedDataPoints value in OTLP JSON response",
+                        },
+                    }
+                    if at != sb.len || parsed > 0x7fff_ffff_ffff_ffffu64 {
+                        fail otel.Error.Encode { detail: "invalid rejectedDataPoints value in OTLP JSON response" }
+                    }
+                    rej = parsed.to_i64()
+                } else {
+                    fail otel.Error.Encode { detail: "invalid rejectedDataPoints value in OTLP JSON response" }
+                }
+            } else {
+                fail otel.Error.Encode { detail: "invalid rejectedDataPoints value in OTLP JSON response" }
+            }
+        }
+    }
+    let msg: str = ""
+    let msg_node: Option<std.json.DocNode> = match ps_node.get("errorMessage") {
+        .Some(n) => .Some(n),
+        .None => ps_node.get("error_message"),
+    }
+    if msg_node is .Some(mn) {
+        if !mn.is_null() {
+            if mn.as_str() is .Some(s) {
+                msg = s
+            } else {
+                fail otel.Error.Encode { detail: "invalid errorMessage value in OTLP JSON response" }
+            }
+        }
+    }
+    if rej != 0i64 || msg.len() > 0u64 {
+        ExportMetricsResponse {
+            partial_success: .Some(MetricsPartialSuccess {
+                rejected_data_points: rej,
+                error_message: move msg,
+            }),
+        }
+    } else {
+        ExportMetricsResponse {}
+    }
+}

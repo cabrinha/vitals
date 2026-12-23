@@ -1,0 +1,981 @@
+/// Interoperable OTLP/Protobuf v1.x metrics wire encoder and decoder over `proto`.
+/// Uses exact precomputed submessage lengths for single-pass forward serialization with
+/// zero intermediate sub-buffers and zero memmove fixups.
+namespace otel_metrics
+
+// ---------------------------------------------------------------------------
+// Exact Protobuf wire size calculators
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn size_ld_field(field: u32, payload_len: u64) -> u64 {
+    proto.size_ld(field, payload_len)
+}
+
+@inline(always)
+priv fn size_str_if_nonempty(field: u32, s: str) -> u64 {
+    let n: u64 = s.len()
+    if n == 0u64 { 0u64 } else { size_ld_field(field, n) }
+}
+
+@inline(always)
+priv fn size_u32_if_nonzero(field: u32, v: u32) -> u64 {
+    if v == 0u32 { 0u64 } else { proto.size_tag(field) + proto.size_varint(v.to_u64()) }
+}
+
+@inline(always)
+priv fn size_enum_if_nonzero(field: u32, v: i32) -> u64 {
+    if v == 0i32 { 0u64 } else { proto.size_tag(field) + proto.size_i32(v) }
+}
+
+@inline(always)
+priv fn size_fixed64_if_nonzero(field: u32, v: u64) -> u64 {
+    if v == 0u64 { 0u64 } else { proto.size_tag(field) + 8u64 }
+}
+
+@inline(always)
+priv fn size_bool_if_true(field: u32, v: bool) -> u64 {
+    if v { proto.size_tag(field) + 1u64 } else { 0u64 }
+}
+
+@inline(always)
+priv fn size_packed_64(field: u32, count: u64) -> u64 {
+    if count == 0u64 { 0u64 } else { size_ld_field(field, count * 8u64) }
+}
+
+@inline
+priv fn size_any_value(v: otel.AttrValue) -> u64 {
+    match v {
+        .Str(s) => size_ld_field(1u32, s.len()),
+        .Bool(_) => 2u64,
+        .Int(n) => 1u64 + proto.size_varint(n.to_u64()),
+        .Float(_) => 9u64,
+        .Bytes(bs) => size_ld_field(7u32, bs.len()),
+        .BoolArray(_) | .IntArray(_) | .FloatArray(_) | .StrArray(_) => size_ld_field(5u32, size_array_inner(v)),
+    }
+}
+
+priv fn size_array_inner(v: otel.AttrValue) -> u64 {
+    match v {
+        .BoolArray(arr) => arr.len() * 4u64,
+        .IntArray(arr) => {
+            let inner: u64 = 0u64
+            for x in arr {
+                let av: u64 = 1u64 + proto.size_varint(x.to_u64())
+                inner += size_ld_field(1u32, av)
+            }
+            inner
+        },
+        .FloatArray(arr) => arr.len() * 11u64,
+        .StrArray(arr) => {
+            let inner: u64 = 0u64
+            for s in arr {
+                let av: u64 = size_ld_field(1u32, s.len())
+                inner += size_ld_field(1u32, av)
+            }
+            inner
+        },
+        _ => 0u64,
+    }
+}
+
+@inline
+priv fn size_key_value(a: otel.Attribute) -> u64 {
+    let av_len: u64 = size_any_value(a.value)
+    size_str_if_nonempty(1u32, a.key) + size_ld_field(2u32, av_len)
+}
+
+priv fn size_scope(sc: otel.Scope) -> u64 {
+    let n: u64 = size_str_if_nonempty(1u32, sc.name)
+        + size_str_if_nonempty(2u32, sc.version)
+        + size_u32_if_nonzero(4u32, sc.dropped_attributes_count)
+    for attr in sc.attributes {
+        n += size_ld_field(3u32, size_key_value(attr))
+    }
+    n
+}
+
+priv fn size_resource(res: otel.Resource) -> u64 {
+    let n: u64 = size_u32_if_nonzero(2u32, res.dropped_attributes_count)
+    for attr in res.attributes {
+        n += size_ld_field(1u32, size_key_value(attr))
+    }
+    n
+}
+
+priv fn size_exemplar(ex: Exemplar) -> u64 {
+    let n: u64 = size_fixed64_if_nonzero(2u32, ex.time_unix_nano)
+    for attr in ex.filtered_attributes {
+        n += size_ld_field(7u32, size_key_value(attr))
+    }
+    if ex.value is .Some(v) {
+        n += match v {
+            .Float(_) => proto.size_tag(3u32) + 8u64,
+            .Int(_) => proto.size_tag(6u32) + 8u64,
+        }
+    }
+    if ex.span_id.is_valid() {
+        n += 10u64
+    }
+    if ex.trace_id.is_valid() {
+        n += 18u64
+    }
+    n
+}
+
+priv fn size_number_data_point(dp: NumberDataPoint) -> u64 {
+    let n: u64 = size_fixed64_if_nonzero(2u32, dp.start_time_unix_nano)
+        + size_fixed64_if_nonzero(3u32, dp.time_unix_nano)
+        + size_u32_if_nonzero(8u32, dp.flags)
+    for attr in dp.attributes {
+        n += size_ld_field(7u32, size_key_value(attr))
+    }
+    if dp.value is .Some(v) {
+        n += match v {
+            .Float(_) => proto.size_tag(4u32) + 8u64,
+            .Int(_) => proto.size_tag(6u32) + 8u64,
+        }
+    }
+    for ex in dp.exemplars {
+        n += size_ld_field(5u32, size_exemplar(ex))
+    }
+    n
+}
+
+priv fn size_histogram_data_point(dp: HistogramDataPoint) -> u64 {
+    let n: u64 = size_fixed64_if_nonzero(2u32, dp.start_time_unix_nano)
+        + size_fixed64_if_nonzero(3u32, dp.time_unix_nano)
+        + size_fixed64_if_nonzero(4u32, dp.count)
+        + size_packed_64(6u32, dp.bucket_counts.len())
+        + size_packed_64(7u32, dp.explicit_bounds.len())
+        + size_u32_if_nonzero(10u32, dp.flags)
+    if dp.sum is .Some(_) {
+        n += proto.size_tag(5u32) + 8u64
+    }
+    if dp.min is .Some(_) {
+        n += proto.size_tag(11u32) + 8u64
+    }
+    if dp.max is .Some(_) {
+        n += proto.size_tag(12u32) + 8u64
+    }
+    for attr in dp.attributes {
+        n += size_ld_field(9u32, size_key_value(attr))
+    }
+    for ex in dp.exemplars {
+        n += size_ld_field(8u32, size_exemplar(ex))
+    }
+    n
+}
+
+priv fn size_gauge(g: Gauge) -> u64 {
+    let n: u64 = 0u64
+    for dp in g.data_points {
+        n += size_ld_field(1u32, size_number_data_point(dp))
+    }
+    n
+}
+
+priv fn size_sum(s: Sum) -> u64 {
+    let n: u64 = size_enum_if_nonzero(2u32, s.aggregation_temporality.to_i32())
+        + size_bool_if_true(3u32, s.is_monotonic)
+    for dp in s.data_points {
+        n += size_ld_field(1u32, size_number_data_point(dp))
+    }
+    n
+}
+
+priv fn size_histogram(h: Histogram) -> u64 {
+    let n: u64 = size_enum_if_nonzero(2u32, h.aggregation_temporality.to_i32())
+    for dp in h.data_points {
+        n += size_ld_field(1u32, size_histogram_data_point(dp))
+    }
+    n
+}
+
+priv fn size_metric(m: Metric) -> u64 {
+    let n: u64 = size_str_if_nonempty(1u32, m.name)
+        + size_str_if_nonempty(2u32, m.description)
+        + size_str_if_nonempty(3u32, m.unit)
+    n += match m.data {
+        .Empty => 0u64,
+        .Gauge(g) => size_ld_field(5u32, size_gauge(g)),
+        .Sum(s) => size_ld_field(7u32, size_sum(s)),
+        .Histogram(h) => size_ld_field(9u32, size_histogram(h)),
+    }
+    for kv in m.metadata {
+        n += size_ld_field(12u32, size_key_value(kv))
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Direct forward writers into `proto.Writer`
+// ---------------------------------------------------------------------------
+
+priv fn write_any_value(mut w: proto.Writer, v: otel.AttrValue) {
+    match v {
+        .Str(s) => w.present_string(1u32, s),
+        .Bool(b) => w.present_bool(2u32, b),
+        .Int(n) => w.present_int64(3u32, n),
+        .Float(f) => w.present_double(4u32, f),
+        .Bytes(bs) => w.present_bytes(7u32, bs.view_of()),
+        .BoolArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for b in arr {
+                w.write_message_header(1u32, 2u64)
+                w.present_bool(2u32, b)
+            }
+        },
+        .IntArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for x in arr {
+                let av: u64 = 1u64 + proto.size_varint(x.to_u64())
+                w.write_message_header(1u32, av)
+                w.present_int64(3u32, x)
+            }
+        },
+        .FloatArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for f in arr {
+                w.write_message_header(1u32, 9u64)
+                w.present_double(4u32, f)
+            }
+        },
+        .StrArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for s in arr {
+                let av: u64 = size_ld_field(1u32, s.len())
+                w.write_message_header(1u32, av)
+                w.present_string(1u32, s)
+            }
+        },
+    }
+}
+
+@inline
+priv fn write_key_value_field(mut w: proto.Writer, field: proto.FieldNumber, a: otel.Attribute) {
+    let key_sz: u64 = size_str_if_nonempty(1u32, a.key)
+    let av_len: u64 = size_any_value(a.value)
+    w.write_message_header(field, key_sz + size_ld_field(2u32, av_len))
+    w.string(1u32, a.key)
+    w.write_message_header(2u32, av_len)
+    write_any_value(mut w, a.value)
+}
+
+priv fn write_scope_field(mut w: proto.Writer, sc: otel.Scope) {
+    let sc_len: u64 = size_scope(sc)
+    if sc_len == 0u64 { return }
+    w.write_message_header(1u32, sc_len)
+    w.string(1u32, sc.name)
+    w.string(2u32, sc.version)
+    for attr in sc.attributes {
+        write_key_value_field(mut w, 3u32, attr)
+    }
+    w.uint32(4u32, sc.dropped_attributes_count)
+}
+
+priv fn write_resource_field(mut w: proto.Writer, res: otel.Resource) {
+    let res_len: u64 = size_resource(res)
+    if res_len == 0u64 { return }
+    w.write_message_header(1u32, res_len)
+    for attr in res.attributes {
+        write_key_value_field(mut w, 1u32, attr)
+    }
+    w.uint32(2u32, res.dropped_attributes_count)
+}
+
+priv fn write_exemplar_field(mut w: proto.Writer, field: proto.FieldNumber, ex: Exemplar) {
+    w.write_message_header(field, size_exemplar(ex))
+    w.fixed64(2u32, ex.time_unix_nano)
+    if ex.value is .Some(v) {
+        match v {
+            .Float(f) => w.present_double(3u32, f),
+            .Int(i) => w.present_sfixed64(6u32, i),
+        }
+    }
+    if ex.span_id.is_valid() {
+        let sb: [u8; 8] = ex.span_id.to_bytes()
+        w.bytes(4u32, sb)
+    }
+    if ex.trace_id.is_valid() {
+        let tb: [u8; 16] = ex.trace_id.to_bytes()
+        w.bytes(5u32, tb)
+    }
+    for attr in ex.filtered_attributes {
+        write_key_value_field(mut w, 7u32, attr)
+    }
+}
+
+priv fn write_number_data_point_field(mut w: proto.Writer, dp: NumberDataPoint) {
+    w.write_message_header(1u32, size_number_data_point(dp))
+    w.fixed64(2u32, dp.start_time_unix_nano)
+    w.fixed64(3u32, dp.time_unix_nano)
+    if dp.value is .Some(v) {
+        match v {
+            .Float(f) => w.present_double(4u32, f),
+            .Int(i) => w.present_sfixed64(6u32, i),
+        }
+    }
+    for ex in dp.exemplars {
+        write_exemplar_field(mut w, 5u32, ex)
+    }
+    for attr in dp.attributes {
+        write_key_value_field(mut w, 7u32, attr)
+    }
+    w.uint32(8u32, dp.flags)
+}
+
+priv fn write_histogram_data_point_field(mut w: proto.Writer, dp: HistogramDataPoint) {
+    w.write_message_header(1u32, size_histogram_data_point(dp))
+    w.fixed64(2u32, dp.start_time_unix_nano)
+    w.fixed64(3u32, dp.time_unix_nano)
+    w.fixed64(4u32, dp.count)
+    if dp.sum is .Some(s) {
+        w.present_double(5u32, s)
+    }
+    w.packed_fixed64(6u32, dp.bucket_counts.view_of())
+    w.packed_double(7u32, dp.explicit_bounds.view_of())
+    for ex in dp.exemplars {
+        write_exemplar_field(mut w, 8u32, ex)
+    }
+    for attr in dp.attributes {
+        write_key_value_field(mut w, 9u32, attr)
+    }
+    w.uint32(10u32, dp.flags)
+    if dp.min is .Some(lo) {
+        w.present_double(11u32, lo)
+    }
+    if dp.max is .Some(hi) {
+        w.present_double(12u32, hi)
+    }
+}
+
+priv fn write_metric_field_sized(mut w: proto.Writer, m: Metric, metric_len: u64) {
+    w.write_message_header(2u32, metric_len)
+    w.string(1u32, m.name)
+    w.string(2u32, m.description)
+    w.string(3u32, m.unit)
+    match m.data {
+        .Empty => (),
+        .Gauge(g) => {
+            w.write_message_header(5u32, size_gauge(g))
+            for dp in g.data_points {
+                write_number_data_point_field(mut w, dp)
+            }
+        },
+        .Sum(s) => {
+            w.write_message_header(7u32, size_sum(s))
+            for dp in s.data_points {
+                write_number_data_point_field(mut w, dp)
+            }
+            w.enum_i32(2u32, s.aggregation_temporality.to_i32())
+            w.bool(3u32, s.is_monotonic)
+        },
+        .Histogram(h) => {
+            w.write_message_header(9u32, size_histogram(h))
+            for dp in h.data_points {
+                write_histogram_data_point_field(mut w, dp)
+            }
+            w.enum_i32(2u32, h.aggregation_temporality.to_i32())
+        },
+    }
+    for kv in m.metadata {
+        write_key_value_field(mut w, 12u32, kv)
+    }
+}
+
+/// Encodes `req` into OTLP/Protobuf wire bytes, appending into `out` (single-pass size cache,
+/// exact pre-reservation).
+pub fn encode_export_metrics_request_into(req: ExportMetricsRequest, mut out: std.bytes.Bytes) {
+    let rm_count: u64 = req.resource_metrics.len()
+    if rm_count == 0u64 { return }
+    let rm_lens: Vec<u64> = Vec.with_capacity<u64>(rm_count)
+    let sm_lens: Vec<u64> = []
+    let metric_lens: Vec<u64> = []
+    let total: u64 = 0u64
+    for rm in req.resource_metrics {
+        let res_len: u64 = size_resource(rm.resource)
+        let rm_len: u64 = (if res_len > 0u64 { size_ld_field(1u32, res_len) } else { 0u64 })
+            + size_str_if_nonempty(3u32, rm.schema_url)
+        for sm in rm.scope_metrics {
+            let sc_len: u64 = size_scope(sm.scope)
+            let sm_len: u64 = (if sc_len > 0u64 { size_ld_field(1u32, sc_len) } else { 0u64 })
+                + size_str_if_nonempty(3u32, sm.schema_url)
+            for m in sm.metrics {
+                let ml: u64 = size_metric(m)
+                metric_lens.push(ml)
+                sm_len += size_ld_field(2u32, ml)
+            }
+            sm_lens.push(sm_len)
+            rm_len += size_ld_field(2u32, sm_len)
+        }
+        rm_lens.push(rm_len)
+        total += size_ld_field(1u32, rm_len)
+    }
+    out.reserve(total)
+    let taken: std.bytes.Bytes = std.mem.take<std.bytes.Bytes>(mut out)
+    let w: proto.Writer = proto.Writer.from_bytes(move taken)
+    let sm_cursor: u64 = 0u64
+    let metric_cursor: u64 = 0u64
+    for i in 0..rm_count {
+        let rm: ResourceMetrics = req.resource_metrics[i]
+        w.write_message_header(1u32, rm_lens[i])
+        write_resource_field(mut w, rm.resource)
+        for sm in rm.scope_metrics {
+            w.write_message_header(2u32, sm_lens[sm_cursor])
+            sm_cursor += 1u64
+            write_scope_field(mut w, sm.scope)
+            for m in sm.metrics {
+                write_metric_field_sized(mut w, m, metric_lens[metric_cursor])
+                metric_cursor += 1u64
+            }
+            w.string(3u32, sm.schema_url)
+        }
+        w.string(3u32, rm.schema_url)
+    }
+    out = w.finish_bytes()
+}
+
+/// Encodes `req` as a standalone OTLP/Protobuf `Vec<u8>`.
+pub fn encode_export_metrics_request(req: ExportMetricsRequest) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_export_metrics_request_into(req, mut out)
+    out.into_vec()
+}
+
+/// Encodes `(resource, scope, metrics)` directly into OTLP/Protobuf wire bytes inside `out`
+/// without cloning `Metric` items.
+pub fn encode_metrics_proto_into(
+    resource: otel.Resource,
+    scope: otel.Scope,
+    metrics: [Metric],
+    mut out: std.bytes.Bytes,
+) {
+    if metrics.len() == 0u64 { return }
+    let res_len: u64 = size_resource(resource)
+    let sc_len: u64 = size_scope(scope)
+    let metric_lens: Vec<u64> = Vec.with_capacity<u64>(metrics.len())
+    let metrics_wire: u64 = 0u64
+    for m in metrics {
+        let ml: u64 = size_metric(m)
+        metric_lens.push(ml)
+        metrics_wire += size_ld_field(2u32, ml)
+    }
+    let sm_len: u64 = (if sc_len > 0u64 { size_ld_field(1u32, sc_len) } else { 0u64 })
+        + metrics_wire
+        + size_str_if_nonempty(3u32, scope.schema_url)
+    let rm_len: u64 = (if res_len > 0u64 { size_ld_field(1u32, res_len) } else { 0u64 })
+        + size_ld_field(2u32, sm_len)
+        + size_str_if_nonempty(3u32, resource.schema_url)
+    let total: u64 = size_ld_field(1u32, rm_len)
+    out.reserve(total)
+    let taken: std.bytes.Bytes = std.mem.take<std.bytes.Bytes>(mut out)
+    let w: proto.Writer = proto.Writer.from_bytes(move taken)
+    w.write_message_header(1u32, rm_len)
+    write_resource_field(mut w, resource)
+    w.write_message_header(2u32, sm_len)
+    write_scope_field(mut w, scope)
+    for i in 0..metrics.len() {
+        write_metric_field_sized(mut w, metrics[i], metric_lens[i])
+    }
+    w.string(3u32, scope.schema_url)
+    w.string(3u32, resource.schema_url)
+    out = w.finish_bytes()
+}
+
+/// Encodes `(resource, scope, metrics)` as a standalone OTLP/Protobuf `Vec<u8>`.
+pub fn encode_metrics_proto(
+    resource: otel.Resource,
+    scope: otel.Scope,
+    metrics: [Metric],
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_metrics_proto_into(resource, scope, metrics, mut out)
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// OTLP Protobuf Decoders (`ExportMetricsServiceRequest` & `ExportMetricsServiceResponse`)
+// ---------------------------------------------------------------------------
+
+priv fn merge_array_attr(
+    move prev_opt: Option<otel.AttrValue>,
+    move next: otel.AttrValue,
+) -> Option<otel.AttrValue> {
+    let next_empty: bool = match next {
+        .StrArray(a) => a.len() == 0u64,
+        .BoolArray(a) => a.len() == 0u64,
+        .IntArray(a) => a.len() == 0u64,
+        .FloatArray(a) => a.len() == 0u64,
+        _ => false,
+    }
+    match move prev_opt {
+        .Some(prev) => {
+            if next_empty {
+                match move prev {
+                    .BoolArray(a) => .Some(.BoolArray(move a)),
+                    .IntArray(a) => .Some(.IntArray(move a)),
+                    .FloatArray(a) => .Some(.FloatArray(move a)),
+                    .StrArray(a) => .Some(.StrArray(move a)),
+                    _ => .Some(move next),
+                }
+            } else {
+                match move prev {
+                    .BoolArray(a) => match move next {
+                        .BoolArray(b) => {
+                            let out: Vec<bool> = move a
+                            for x in move b { out.push(x) }
+                            .Some(.BoolArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    .IntArray(a) => match move next {
+                        .IntArray(b) => {
+                            let out: Vec<i64> = move a
+                            for x in move b { out.push(x) }
+                            .Some(.IntArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    .FloatArray(a) => match move next {
+                        .FloatArray(b) => {
+                            let out: Vec<f64> = move a
+                            for x in move b { out.push(x) }
+                            .Some(.FloatArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    .StrArray(a) => match move next {
+                        .StrArray(b) => {
+                            let out: Vec<str> = move a
+                            for x in move b { out.push(move x) }
+                            .Some(.StrArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    _ => .Some(move next),
+                }
+            }
+        },
+        .None => .Some(move next),
+    }
+}
+
+priv fn decode_any_value_into(
+    mut r: proto.Reader,
+    data: [u8],
+    move prev: Option<otel.AttrValue>,
+) -> Option<otel.AttrValue> fails { proto.Error } {
+    let out: Option<otel.AttrValue> = move prev
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => out = .Some(.Str(r.string(data, f)?)),
+            2u32 => out = .Some(.Bool(r.bool(data, f)?)),
+            3u32 => out = .Some(.Int(r.int64(data, f)?)),
+            4u32 => out = .Some(.Float(r.double(data, f)?)),
+            5u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_array_value(mut sub, data)? is .Some(arr) {
+                    out = merge_array_attr(move out, move arr)
+                } else {
+                    out = .None
+                }
+            },
+            6u32 => {
+                let _ = r.child(data, f)?
+                out = .None
+            },
+            7u32 => out = .Some(.Bytes(r.bytes(data, f)?)),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn decode_array_value(mut r: proto.Reader, data: [u8]) -> Option<otel.AttrValue> fails { proto.Error } {
+    let items: Vec<otel.AttrValue> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_any_value_into(mut sub, data, .None)? is .Some(v) {
+                    items.push(move v)
+                }
+            },
+            _ => (),
+        }
+    }
+    if items.len() == 0u64 {
+        return .Some(.StrArray([]))
+    }
+    match items[0u64] {
+        .Bool(_) => {
+            let out: Vec<bool> = Vec.with_capacity<bool>(items.len())
+            for item in items {
+                if item is .Bool(b) { out.push(b) }
+            }
+            .Some(.BoolArray(move out))
+        },
+        .Int(_) => {
+            let out: Vec<i64> = Vec.with_capacity<i64>(items.len())
+            for item in items {
+                if item is .Int(n) { out.push(n) }
+            }
+            .Some(.IntArray(move out))
+        },
+        .Float(_) => {
+            let out: Vec<f64> = Vec.with_capacity<f64>(items.len())
+            for item in items {
+                if item is .Float(fv) { out.push(fv) }
+            }
+            .Some(.FloatArray(move out))
+        },
+        .Str(_) => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            for item in items {
+                if item is .Str(s) { out.push(s.clone()) }
+            }
+            .Some(.StrArray(move out))
+        },
+        _ => .None,
+    }
+}
+
+priv fn decode_key_value(mut r: proto.Reader, data: [u8]) -> Option<otel.Attribute> fails { proto.Error } {
+    let key: str = ""
+    let val: Option<otel.AttrValue> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => key = r.string(data, f)?,
+            2u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                val = decode_any_value_into(mut sub, data, move val)?
+            },
+            _ => (),
+        }
+    }
+    match val {
+        .Some(v) => .Some(otel.Attribute { key, value: move v }),
+        .None => .None,
+    }
+}
+
+priv fn decode_scope_into(mut r: proto.Reader, data: [u8], mut sc: otel.Scope) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => sc.name = r.string(data, f)?,
+            2u32 => sc.version = r.string(data, f)?,
+            3u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    sc.attributes.push(move kv)
+                }
+            },
+            4u32 => sc.dropped_attributes_count = r.uint32(data, f)?,
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_resource_into(mut r: proto.Reader, data: [u8], mut res: otel.Resource) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    res.attributes.push(move kv)
+                }
+            },
+            2u32 => res.dropped_attributes_count = r.uint32(data, f)?,
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_exemplar(mut r: proto.Reader, data: [u8]) -> Exemplar fails { proto.Error } {
+    let ex: Exemplar = Exemplar {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2u32 => ex.time_unix_nano = r.fixed64(data, f)?,
+            3u32 => ex.value = .Some(.Float(r.double(data, f)?)),
+            4u32 => {
+                let bs: [u8] = r.bytes_view(data, f)?
+                if bs.len() == 8u64 {
+                    ex.span_id = otel.SpanId { raw: std.bytes.load_u64_be(bs, 0u64) }
+                }
+            },
+            5u32 => {
+                let bs: [u8] = r.bytes_view(data, f)?
+                if bs.len() == 16u64 {
+                    ex.trace_id = otel.TraceId {
+                        hi: std.bytes.load_u64_be(bs, 0u64),
+                        lo: std.bytes.load_u64_be(bs, 8u64),
+                    }
+                }
+            },
+            6u32 => ex.value = .Some(.Int(r.sfixed64(data, f)?)),
+            7u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    ex.filtered_attributes.push(move kv)
+                }
+            },
+            _ => (),
+        }
+    }
+    ex
+}
+
+priv fn decode_number_data_point(mut r: proto.Reader, data: [u8]) -> NumberDataPoint fails { proto.Error } {
+    let dp: NumberDataPoint = NumberDataPoint {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2u32 => dp.start_time_unix_nano = r.fixed64(data, f)?,
+            3u32 => dp.time_unix_nano = r.fixed64(data, f)?,
+            4u32 => dp.value = .Some(.Float(r.double(data, f)?)),
+            5u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                dp.exemplars.push(decode_exemplar(mut sub, data)?)
+            },
+            6u32 => dp.value = .Some(.Int(r.sfixed64(data, f)?)),
+            7u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    dp.attributes.push(move kv)
+                }
+            },
+            8u32 => dp.flags = r.uint32(data, f)?,
+            _ => (),
+        }
+    }
+    dp
+}
+
+priv fn decode_histogram_data_point(mut r: proto.Reader, data: [u8]) -> HistogramDataPoint fails { proto.Error } {
+    let dp: HistogramDataPoint = HistogramDataPoint {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2u32 => dp.start_time_unix_nano = r.fixed64(data, f)?,
+            3u32 => dp.time_unix_nano = r.fixed64(data, f)?,
+            4u32 => dp.count = r.fixed64(data, f)?,
+            5u32 => dp.sum = .Some(r.double(data, f)?),
+            6u32 => r.read_repeated_fixed64(data, f, mut dp.bucket_counts)?,
+            7u32 => r.read_repeated_double(data, f, mut dp.explicit_bounds)?,
+            8u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                dp.exemplars.push(decode_exemplar(mut sub, data)?)
+            },
+            9u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    dp.attributes.push(move kv)
+                }
+            },
+            10u32 => dp.flags = r.uint32(data, f)?,
+            11u32 => dp.min = .Some(r.double(data, f)?),
+            12u32 => dp.max = .Some(r.double(data, f)?),
+            _ => (),
+        }
+    }
+    dp
+}
+
+priv fn decode_gauge_into(mut r: proto.Reader, data: [u8], mut g: Gauge) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                g.data_points.push(decode_number_data_point(mut sub, data)?)
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_sum_into(mut r: proto.Reader, data: [u8], mut s: Sum) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                s.data_points.push(decode_number_data_point(mut sub, data)?)
+            },
+            2u32 => s.aggregation_temporality = AggregationTemporality.from_i32(r.enum_i32(data, f)?),
+            3u32 => s.is_monotonic = r.bool(data, f)?,
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_histogram_into(mut r: proto.Reader, data: [u8], mut h: Histogram) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                h.data_points.push(decode_histogram_data_point(mut sub, data)?)
+            },
+            2u32 => h.aggregation_temporality = AggregationTemporality.from_i32(r.enum_i32(data, f)?),
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_metric(mut r: proto.Reader, data: [u8]) -> Metric fails { proto.Error } {
+    let m: Metric = Metric { name: "" }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => m.name = r.string(data, f)?,
+            2u32 => m.description = r.string(data, f)?,
+            3u32 => m.unit = r.string(data, f)?,
+            5u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let g: Gauge = match std.mem.replace<MetricData>(mut m.data, .Empty) {
+                    .Gauge(prev) => move prev,
+                    _ => Gauge {},
+                }
+                decode_gauge_into(mut sub, data, mut g)?
+                m.data = .Gauge(move g)
+            },
+            7u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let s: Sum = match std.mem.replace<MetricData>(mut m.data, .Empty) {
+                    .Sum(prev) => move prev,
+                    _ => Sum { aggregation_temporality: .Unspecified, is_monotonic: false },
+                }
+                decode_sum_into(mut sub, data, mut s)?
+                m.data = .Sum(move s)
+            },
+            9u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let h: Histogram = match std.mem.replace<MetricData>(mut m.data, .Empty) {
+                    .Histogram(prev) => move prev,
+                    _ => Histogram { aggregation_temporality: .Unspecified },
+                }
+                decode_histogram_into(mut sub, data, mut h)?
+                m.data = .Histogram(move h)
+            },
+            10u32 | 11u32 => {
+                let _ = r.child(data, f)?
+                m.data = .Empty
+            },
+            12u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    m.metadata.push(move kv)
+                }
+            },
+            _ => (),
+        }
+    }
+    m
+}
+
+priv fn decode_scope_metrics(mut r: proto.Reader, data: [u8]) -> ScopeMetrics fails { proto.Error } {
+    let sm: ScopeMetrics = ScopeMetrics {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                decode_scope_into(mut sub, data, mut sm.scope)?
+            },
+            2u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                sm.metrics.push(decode_metric(mut sub, data)?)
+            },
+            3u32 => sm.schema_url = r.string(data, f)?,
+            _ => (),
+        }
+    }
+    if sm.schema_url.len() > 0u64 {
+        sm.scope.schema_url = sm.schema_url.clone()
+    }
+    sm
+}
+
+priv fn decode_resource_metrics(mut r: proto.Reader, data: [u8]) -> ResourceMetrics fails { proto.Error } {
+    let rm: ResourceMetrics = ResourceMetrics {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                decode_resource_into(mut sub, data, mut rm.resource)?
+            },
+            2u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                rm.scope_metrics.push(decode_scope_metrics(mut sub, data)?)
+            },
+            3u32 => rm.schema_url = r.string(data, f)?,
+            _ => (),
+        }
+    }
+    if rm.schema_url.len() > 0u64 {
+        rm.resource.schema_url = rm.schema_url.clone()
+    }
+    rm
+}
+
+/// Decodes an OTLP/Protobuf `ExportMetricsServiceRequest` from raw wire bytes.
+/// Repeated singular embedded messages merge in wire order and packed/unpacked repeated
+/// numeric fields (`bucket_counts`, `explicit_bounds`) are both accepted.
+pub fn decode_export_metrics_request(
+    data: [u8],
+    options: proto.Options = proto.Options.standard(),
+) -> ExportMetricsRequest fails { otel.Error } {
+    let req: ExportMetricsRequest = ExportMetricsRequest {}
+    try {
+        let r: proto.Reader = proto.Reader.new(data, options)?
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                1u32 => {
+                    let sub: proto.Reader = r.child(data, f)?
+                    req.resource_metrics.push(decode_resource_metrics(mut sub, data)?)
+                },
+                _ => (),
+            }
+        }
+    } catch {
+        err => fail otel.Error.Proto { err },
+    }
+    req
+}
+
+priv fn decode_metrics_partial_success_into(
+    mut r: proto.Reader,
+    data: [u8],
+    mut ps: MetricsPartialSuccess,
+) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => ps.rejected_data_points = r.int64(data, f)?,
+            2u32 => ps.error_message = r.string(data, f)?,
+            _ => (),
+        }
+    }
+}
+
+/// Decodes an OTLP/Protobuf `ExportMetricsServiceResponse` (including `partial_success`).
+pub fn decode_export_metrics_response(
+    data: [u8],
+    options: proto.Options = proto.Options.standard(),
+) -> ExportMetricsResponse fails { otel.Error } {
+    let resp: ExportMetricsResponse = ExportMetricsResponse {}
+    if data.len() == 0u64 { return resp }
+    let ps: MetricsPartialSuccess = MetricsPartialSuccess {}
+    try {
+        let r: proto.Reader = proto.Reader.new(data, options)?
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                1u32 => {
+                    let sub: proto.Reader = r.child(data, f)?
+                    decode_metrics_partial_success_into(mut sub, data, mut ps)?
+                },
+                _ => (),
+            }
+        }
+    } catch {
+        err => fail otel.Error.Proto { err },
+    }
+    if ps.rejected_data_points != 0i64 || ps.error_message.len() > 0u64 {
+        resp.partial_success = .Some(move ps)
+    }
+    resp
+}

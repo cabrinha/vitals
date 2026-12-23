@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  check:
+    name: Check, lint & test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh \
+            | sh -s -- --version v0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check --all-errors
+
+      - name: Lint
+        run: |
+          if blood lint 2>&1 | grep -E '^(src/|otel_metrics\.)'; then
+            echo "Lint findings in otel_metrics"
+            exit 1
+          fi
+
+      - name: Test (debug)
+        run: blood test
+
+      - name: Test (release)
+        run: blood test --release

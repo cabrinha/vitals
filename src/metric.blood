@@ -1,0 +1,248 @@
+/// OpenTelemetry metrics data model matching OTLP v1.x (`Gauge`, `Sum`, `Histogram`,
+/// `NumberDataPoint`, `HistogramDataPoint`, `Exemplar`, `ScopeMetrics`, `ResourceMetrics`,
+/// and `ExportMetricsRequest` / `ExportMetricsResponse`).
+namespace otel_metrics
+
+/// Bitmask for `DataPointFlags.DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK` (`1`).
+pub const DATA_POINT_FLAG_NO_RECORDED_VALUE: u32 = 1u32
+
+/// OpenTelemetry `AggregationTemporality` matching OTLP wire enum numbers (`0..=2`).
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum AggregationTemporality {
+    Unspecified,
+    Delta,
+    Cumulative,
+}
+
+/// OTLP wire enum number for `t`.
+@inline(always)
+pub fn AggregationTemporality.to_i32(t: AggregationTemporality) -> i32 {
+    match t {
+        .Unspecified => 0i32,
+        .Delta => 1i32,
+        .Cumulative => 2i32,
+    }
+}
+
+/// Decodes an OTLP wire enum number to `AggregationTemporality`, defaulting unknown values to `Unspecified`.
+@inline(always)
+pub fn AggregationTemporality.from_i32(v: i32) -> AggregationTemporality {
+    match v {
+        1i32 => .Delta,
+        2i32 => .Cumulative,
+        _ => .Unspecified,
+    }
+}
+
+/// Numeric measurement value for `NumberDataPoint` and `Exemplar` (`as_double` or `as_int`).
+@derive(std.Eq, std.Show, Copy)
+pub enum NumberValue {
+    Float(f64),
+    Int(i64),
+}
+
+/// Sampled measurement exemplar linking a metric data point to a trace/span context.
+@derive(std.Eq, std.Show)
+pub struct Exemplar {
+    pub filtered_attributes: Vec<otel.Attribute> = [],
+    pub time_unix_nano: u64 = 0u64,
+    pub value: Option<NumberValue> = .None,
+    pub span_id: otel.SpanId = otel.SpanId.invalid(),
+    pub trace_id: otel.TraceId = otel.TraceId.invalid(),
+}
+
+/// Single scalar data point belonging to a `Gauge` or `Sum` metric.
+@derive(std.Eq, std.Show)
+pub struct NumberDataPoint {
+    pub attributes: Vec<otel.Attribute> = [],
+    pub start_time_unix_nano: u64 = 0u64,
+    pub time_unix_nano: u64 = 0u64,
+    pub value: Option<NumberValue> = .None,
+    pub exemplars: Vec<Exemplar> = [],
+    pub flags: u32 = 0u32,
+}
+
+/// Constructs a `NumberDataPoint` carrying a 64-bit signed integer value (`as_int`).
+pub fn NumberDataPoint.int(
+    time_unix_nano: u64,
+    value: i64,
+    move attributes: Vec<otel.Attribute> = [],
+    start_time_unix_nano: u64 = 0u64,
+) -> NumberDataPoint {
+    NumberDataPoint {
+        attributes: move attributes,
+        start_time_unix_nano,
+        time_unix_nano,
+        value: .Some(.Int(value)),
+        exemplars: [],
+        flags: 0u32,
+    }
+}
+
+/// Constructs a `NumberDataPoint` carrying a 64-bit floating-point value (`as_double`).
+pub fn NumberDataPoint.float(
+    time_unix_nano: u64,
+    value: f64,
+    move attributes: Vec<otel.Attribute> = [],
+    start_time_unix_nano: u64 = 0u64,
+) -> NumberDataPoint {
+    NumberDataPoint {
+        attributes: move attributes,
+        start_time_unix_nano,
+        time_unix_nano,
+        value: .Some(.Float(value)),
+        exemplars: [],
+        flags: 0u32,
+    }
+}
+
+/// Single distribution data point belonging to a `Histogram` metric.
+/// When `explicit_bounds` has `N` boundaries, `bucket_counts` holds `N + 1` bucket counts
+/// (`(-inf, b0]`, `(b0, b1]`, ..., `(b_{N-1}, +inf)`).
+@derive(std.Eq, std.Show)
+pub struct HistogramDataPoint {
+    pub attributes: Vec<otel.Attribute> = [],
+    pub start_time_unix_nano: u64 = 0u64,
+    pub time_unix_nano: u64 = 0u64,
+    pub count: u64 = 0u64,
+    pub sum: Option<f64> = .None,
+    pub bucket_counts: Vec<u64> = [],
+    pub explicit_bounds: Vec<f64> = [],
+    pub exemplars: Vec<Exemplar> = [],
+    pub flags: u32 = 0u32,
+    pub min: Option<f64> = .None,
+    pub max: Option<f64> = .None,
+}
+
+/// OTLP `Gauge` metric payload (instantaneous point-in-time scalar measurements).
+@derive(std.Eq, std.Show)
+pub struct Gauge {
+    pub data_points: Vec<NumberDataPoint> = [],
+}
+
+/// OTLP `Sum` metric payload (monotonic counters or non-monotonic up-down sums).
+@derive(std.Eq, std.Show)
+pub struct Sum {
+    pub data_points: Vec<NumberDataPoint> = [],
+    pub aggregation_temporality: AggregationTemporality = .Cumulative,
+    pub is_monotonic: bool = false,
+}
+
+/// OTLP `Histogram` metric payload (explicit-bucket distribution measurements).
+@derive(std.Eq, std.Show)
+pub struct Histogram {
+    pub data_points: Vec<HistogramDataPoint> = [],
+    pub aggregation_temporality: AggregationTemporality = .Cumulative,
+}
+
+/// Discriminated metric payload matching OTLP `Metric.data` `oneof`.
+@derive(std.Eq, std.Show)
+pub enum MetricData {
+    Empty,
+    Gauge(Gauge),
+    Sum(Sum),
+    Histogram(Histogram),
+}
+
+/// Single OTLP `Metric` descriptor and data payload.
+@derive(std.Eq, std.Show)
+pub struct Metric {
+    pub name: str,
+    pub description: str = "",
+    pub unit: str = "",
+    pub data: MetricData = .Empty,
+    pub metadata: Vec<otel.Attribute> = [],
+}
+
+/// Constructs a `Gauge` metric.
+pub fn Metric.gauge(
+    name: str,
+    move data_points: Vec<NumberDataPoint>,
+    description: str = "",
+    unit: str = "",
+) -> Metric {
+    Metric {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        data: .Gauge(Gauge { data_points: move data_points }),
+        metadata: [],
+    }
+}
+
+/// Constructs a `Sum` metric.
+pub fn Metric.sum(
+    name: str,
+    move data_points: Vec<NumberDataPoint>,
+    aggregation_temporality: AggregationTemporality = .Cumulative,
+    is_monotonic: bool = true,
+    description: str = "",
+    unit: str = "",
+) -> Metric {
+    Metric {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        data: .Sum(Sum {
+            data_points: move data_points,
+            aggregation_temporality,
+            is_monotonic,
+        }),
+        metadata: [],
+    }
+}
+
+/// Constructs a `Histogram` metric.
+pub fn Metric.histogram(
+    name: str,
+    move data_points: Vec<HistogramDataPoint>,
+    aggregation_temporality: AggregationTemporality = .Cumulative,
+    description: str = "",
+    unit: str = "",
+) -> Metric {
+    Metric {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        data: .Histogram(Histogram {
+            data_points: move data_points,
+            aggregation_temporality,
+        }),
+        metadata: [],
+    }
+}
+
+/// OTLP `ScopeMetrics` message grouping metrics from one `InstrumentationScope`.
+@derive(std.Eq, std.Show)
+pub struct ScopeMetrics {
+    pub scope: otel.Scope = otel.Scope {},
+    pub metrics: Vec<Metric> = [],
+    pub schema_url: str = "",
+}
+
+/// OTLP `ResourceMetrics` message grouping scoped metrics from one `Resource`.
+@derive(std.Eq, std.Show)
+pub struct ResourceMetrics {
+    pub resource: otel.Resource = otel.Resource.empty(),
+    pub scope_metrics: Vec<ScopeMetrics> = [],
+    pub schema_url: str = "",
+}
+
+/// Top-level OTLP `ExportMetricsServiceRequest`.
+@derive(std.Eq, std.Show)
+pub struct ExportMetricsRequest {
+    pub resource_metrics: Vec<ResourceMetrics> = [],
+}
+
+/// OTLP `ExportMetricsPartialSuccess` returned by collectors on partial acceptance.
+@derive(std.Eq, std.Show)
+pub struct MetricsPartialSuccess {
+    pub rejected_data_points: i64 = 0i64,
+    pub error_message: str = "",
+}
+
+/// Top-level OTLP `ExportMetricsServiceResponse`.
+@derive(std.Eq, std.Show)
+pub struct ExportMetricsResponse {
+    pub partial_success: Option<MetricsPartialSuccess> = .None,
+}

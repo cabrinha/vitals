@@ -1,0 +1,20 @@
+/// `otel_metrics`: pure-Blood OpenTelemetry OTLP Metrics v1.x data model,
+/// Protobuf and JSON codecs, environment configuration, and OTLP/HTTP exporter
+/// built on Blood's `otel`, `proto`, and `http` packages.
+Package {
+    name: "otel_metrics"
+    version: "0.1.0"
+    toolchain: "0.0.19"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood, caps: [] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,350 @@
+/// OTLP/HTTP metrics exporter over `http.Client` with protobuf or JSON wire encoding,
+/// optional gzip compression, bounded retry with `Retry-After`, partial-success decoding,
+/// and standard `OTEL_EXPORTER_OTLP_METRICS_*` / `OTEL_EXPORTER_OTLP_*` env configuration.
+namespace otel_metrics
+
+/// Default OTLP/HTTP metrics endpoint (`http://localhost:4318/v1/metrics`).
+pub const DEFAULT_OTLP_METRICS_ENDPOINT: str = "http://localhost:4318/v1/metrics"
+
+priv fn trim_ows(bytes: [u8], start: u64, end: u64) -> (u64, u64) requires start <= end && end <= bytes.len() {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && (bytes[s] == 32u8 || bytes[s] == 9u8) {
+        s += 1u64
+    }
+    while e > s && (bytes[e - 1u64] == 32u8 || bytes[e - 1u64] == 9u8) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+/// Default `otel.OtlpHttpConfig` targeting `DEFAULT_OTLP_METRICS_ENDPOINT`.
+pub fn default_config() -> otel.OtlpHttpConfig {
+    otel.OtlpHttpConfig { endpoint: DEFAULT_OTLP_METRICS_ENDPOINT }
+}
+
+/// Appends `/v1/metrics` to a base OTLP endpoint URL path when not already present,
+/// preserving any trailing query string.
+pub fn normalize_metrics_endpoint(base: str) -> str {
+    let b: [u8] = base
+    let (s, e): (u64, u64) = trim_ows(b, 0u64, b.len())
+    if s == e {
+        return DEFAULT_OTLP_METRICS_ENDPOINT
+    }
+    let trimmed: str = std.text.from_utf8_slice(b[s..e]) ?? return DEFAULT_OTLP_METRICS_ENDPOINT
+    let tb: [u8] = trimmed
+    let q: u64 = tb.find_byte(0u64, tb.len(), 63u8)
+    let path_part: str = std.text.from_utf8_slice(tb[0u64..q]) ?? trimmed.clone()
+    let suffix: str = if q < tb.len() {
+        std.text.from_utf8_slice(tb[q..tb.len()]) ?? ""
+    } else {
+        ""
+    }
+    if path_part.ends_with("/v1/metrics") {
+        return trimmed
+    }
+    if path_part.ends_with("/") {
+        return "${path_part}v1/metrics$suffix"
+    }
+    "${path_part}/v1/metrics$suffix"
+}
+
+priv fn read_env_trimmed(name: str) -> Option<str> needs { std.sys.Env } {
+    let raw: str = match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let b: [u8] = raw
+    let (s, e): (u64, u64) = trim_ows(b, 0u64, b.len())
+    if s == e {
+        return .None
+    }
+    try {
+        .Some(std.text.from_utf8_slice(b[s..e])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn env_var_trimmed(primary: str, fallback: str) -> Option<str> needs { std.sys.Env } {
+    match read_env_trimmed(primary) {
+        .Some(v) => .Some(v),
+        .None => read_env_trimmed(fallback),
+    }
+}
+
+/// Loads `otel.OtlpHttpConfig` for metrics from standard OpenTelemetry environment variables:
+/// `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`,
+/// `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL`,
+/// `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` / `OTEL_EXPORTER_OTLP_COMPRESSION`,
+/// `OTEL_EXPORTER_OTLP_METRICS_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS`,
+/// `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` / `OTEL_EXPORTER_OTLP_TIMEOUT`.
+/// Whitespace-only values count as unset; values are trimmed of OWS.
+pub fn config_from_env() -> otel.OtlpHttpConfig needs { std.sys.Env } fails { otel.Error } {
+    let cfg: otel.OtlpHttpConfig = default_config()
+    match read_env_trimmed("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") {
+        .Some(ep) => {
+            cfg.endpoint = ep
+        }
+        .None => match read_env_trimmed("OTEL_EXPORTER_OTLP_ENDPOINT") {
+            .Some(base) => {
+                cfg.endpoint = normalize_metrics_endpoint(base)
+            }
+            .None => {}
+        },
+    }
+    if env_var_trimmed("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL") is .Some(p) {
+        if std.text.eq_ignore_ascii_case(p, "http/protobuf") {
+            cfg.protocol = .Protobuf
+        } else if std.text.eq_ignore_ascii_case(p, "http/json") {
+            cfg.protocol = .Json
+        } else {
+            fail otel.Error.InvalidConfig { detail: "unsupported OTLP protocol: $p" }
+        }
+    }
+    if env_var_trimmed("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION") is .Some(c) {
+        if std.text.eq_ignore_ascii_case(c, "gzip") {
+            cfg.compression = .Gzip
+        } else if std.text.eq_ignore_ascii_case(c, "none") {
+            cfg.compression = .None
+        } else {
+            fail otel.Error.InvalidConfig { detail: "unsupported OTLP compression: $c" }
+        }
+    }
+    if env_var_trimmed("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS") is .Some(h) {
+        cfg.headers = otel.parse_otlp_headers_env(h)
+    }
+    if env_var_trimmed("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT") is .Some(t) {
+        let tb: [u8] = t
+        let at: u64 = 0u64
+        let parsed: u64 = try {
+            std.bytes.parse_u64(tb, 10u8, mut at)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail otel.Error.InvalidConfig { detail: "invalid OTLP timeout: $t" },
+        }
+        if at != tb.len() {
+            fail otel.Error.InvalidConfig { detail: "invalid OTLP timeout: $t" }
+        }
+        cfg.timeout_ms = parsed
+    }
+    cfg
+}
+
+priv fn is_otlp_retryable_client_error(err: http.ClientError) -> bool {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. }
+                | http.RequestError.Dns { .. }
+                | http.RequestError.Timeout { .. }
+                | http.RequestError.Transport { .. }
+                | http.RequestError.BodyRead { .. } => true,
+            http.RequestError.InvalidUrl { .. }
+                | http.RequestError.InvalidHeader { .. }
+                | http.RequestError.Insecure
+                | http.RequestError.Downgrade { .. }
+                | http.RequestError.BadRedirect { .. }
+                | http.RequestError.TooManyRedirects { .. }
+                | http.RequestError.Tls { .. }
+                | http.RequestError.Cancelled => false,
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => otel.is_otlp_retryable_status(status),
+            http.ResponseError.BodyTooLarge { .. }
+                | http.ResponseError.Decode { .. }
+                | http.ResponseError.Malformed { .. } => false,
+        },
+    }
+}
+
+priv fn parse_retry_after_ms(raw: str, max_ms: u64) -> Option<u64> {
+    let secs: u64 = http.parse_retry_after_secs(raw)?
+    .Some(std.num.min<u64>(secs.saturating_mul(1000u64), max_ms))
+}
+
+priv fn is_reserved_otlp_header(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "content-type")
+        || std.text.eq_ignore_ascii_case(name, "content-encoding")
+}
+
+priv fn build_encoded_request(
+    endpoint: str,
+    protocol: otel.OtlpProtocol,
+    compression: otel.Compression,
+    headers: [(str, str)],
+    timeout_ms: u64,
+    max_response_bytes: u64,
+) -> http.ClientRequest fails { otel.Error } {
+    let req0: http.ClientRequest = http.ClientRequest.post(endpoint)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+        .with_max_response_bytes(max_response_bytes)
+    try {
+        let cur: http.ClientRequest = move req0
+        for h in headers {
+            let (hk, hv): (str, str) = h
+            if !is_reserved_otlp_header(hk) {
+                cur = cur.with_added_header(hk, hv)?
+            }
+        }
+        cur = cur.with_header("Content-Type", protocol.content_type())?
+        if compression is .Gzip {
+            cur = cur.with_header("Content-Encoding", "gzip")?
+        } else {
+            cur.headers.remove("Content-Encoding")
+        }
+        move cur
+    } catch {
+        err => fail otel.Error.InvalidConfig { detail: "invalid OTLP header: ${std.text.show(err)}" },
+    }
+}
+
+priv fn retry_sleep_duration(ms: u64) -> std.time.Duration {
+    std.time.nanos(ms.saturating_mul(1_000_000u64))
+}
+
+/// Stateful OTLP/HTTP metrics exporter with reusable encoding and gzip buffers.
+pub struct OtlpHttpExporter {
+    pub config: otel.OtlpHttpConfig,
+    priv encode_buf: std.bytes.Bytes,
+    priv gzip_buf: Vec<u8>,
+}
+
+/// Creates a new `OtlpHttpExporter` from `config` (defaults to `default_config()`).
+pub fn OtlpHttpExporter.new(
+    move config: otel.OtlpHttpConfig = default_config(),
+) -> OtlpHttpExporter {
+    OtlpHttpExporter {
+        config: move config,
+        encode_buf: std.bytes.Bytes.with_capacity(4096u64),
+        gzip_buf: Vec.new<u8>(),
+    }
+}
+
+priv fn OtlpHttpExporter.send_encoded(
+    mut exp: OtlpHttpExporter,
+) -> ExportMetricsResponse needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    if exp.config.compression is .Gzip {
+        exp.gzip_buf.clear()
+        let _ = std.compress.gzip.compress_into(
+            exp.encode_buf.view_of(),
+            mut exp.gzip_buf,
+        )
+    }
+
+    let attempt: u32 = 0u32
+    let backoff_ms: u64 = std.num.min<u64>(exp.config.initial_backoff_ms, exp.config.max_backoff_ms)
+    let body: Vec<u8> = loop {
+        let req1: http.ClientRequest = build_encoded_request(
+            exp.config.endpoint,
+            exp.config.protocol,
+            exp.config.compression,
+            exp.config.headers.view_of(),
+            exp.config.timeout_ms,
+            exp.config.max_response_bytes,
+        )?
+        let body_copy: Vec<u8> = match exp.config.compression {
+            .Gzip => {
+                let v: Vec<u8> = Vec.with_capacity_u8(exp.gzip_buf.len())
+                v.push_bytes(exp.gzip_buf.view_of())
+                v
+            },
+            .None => {
+                let src: [u8] = exp.encode_buf.view_of()
+                let v: Vec<u8> = Vec.with_capacity_u8(src.len())
+                v.push_bytes(src)
+                v
+            },
+        }
+        let req: http.ClientRequest = req1.with_bytes_body(move body_copy)
+
+        let resp_res: Result<http.ClientResponse, http.ClientError> = try {
+            http.Client.execute(req)?
+        }
+        match move resp_res {
+            .Ok(resp) => {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    break move resp.body
+                }
+                let retryable: bool = otel.is_otlp_retryable_status(resp.status)
+                if !retryable || attempt >= exp.config.max_retries {
+                    fail otel.Error.Http {
+                        detail: "OTLP HTTP collector returned status ${resp.status}",
+                        status: resp.status,
+                        retryable,
+                    }
+                }
+                let wait_ms: u64 = match resp.headers.get("Retry-After") {
+                    .Some(ra) => parse_retry_after_ms(ra, exp.config.max_backoff_ms) ?? backoff_ms,
+                    .None => backoff_ms,
+                }
+                if wait_ms > 0u64 {
+                    std.sys.Clock.sleep(retry_sleep_duration(wait_ms))
+                }
+                backoff_ms = std.num.min<u64>(backoff_ms.saturating_mul(2u64), exp.config.max_backoff_ms)
+                attempt += 1u32
+            },
+            .Err(err) => {
+                let retryable: bool = is_otlp_retryable_client_error(err)
+                let status: u16 = err.status() ?? 0u16
+                if !retryable || attempt >= exp.config.max_retries {
+                    fail otel.Error.Http {
+                        detail: "OTLP HTTP request failed",
+                        status,
+                        retryable,
+                    }
+                }
+                if backoff_ms > 0u64 {
+                    std.sys.Clock.sleep(retry_sleep_duration(backoff_ms))
+                }
+                backoff_ms = std.num.min<u64>(backoff_ms.saturating_mul(2u64), exp.config.max_backoff_ms)
+                attempt += 1u32
+            },
+        }
+    }
+
+    if body.len() == 0u64 {
+        return ExportMetricsResponse {}
+    }
+    match exp.config.protocol {
+        .Protobuf => decode_export_metrics_response(body.view_of())?,
+        .Json => decode_export_metrics_response_json(body.view_of())?,
+    }
+}
+
+/// Encodes and exports an `ExportMetricsRequest` over OTLP/HTTP.
+pub fn OtlpHttpExporter.export_request(
+    mut exp: OtlpHttpExporter,
+    req: ExportMetricsRequest,
+) -> ExportMetricsResponse needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    if req.resource_metrics.len() == 0u64 {
+        return ExportMetricsResponse {}
+    }
+    exp.encode_buf.clear()
+    match exp.config.protocol {
+        .Protobuf => encode_export_metrics_request_into(req, mut exp.encode_buf),
+        .Json => encode_export_metrics_json_into(req, mut exp.encode_buf),
+    }
+    exp.send_encoded()?
+}
+
+/// Encodes and exports `(resource, scope, metrics)` over OTLP/HTTP without cloning `Metric` items.
+pub fn OtlpHttpExporter.export_metrics(
+    mut exp: OtlpHttpExporter,
+    resource: otel.Resource,
+    scope: otel.Scope,
+    metrics: [Metric],
+) -> ExportMetricsResponse needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    if metrics.len() == 0u64 {
+        return ExportMetricsResponse {}
+    }
+    exp.encode_buf.clear()
+    match exp.config.protocol {
+        .Protobuf => encode_metrics_proto_into(resource, scope, metrics, mut exp.encode_buf),
+        .Json => encode_metrics_json_into(resource, scope, metrics, mut exp.encode_buf),
+    }
+    exp.send_encoded()?
+}
