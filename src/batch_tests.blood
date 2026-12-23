@@ -1,0 +1,249 @@
+/// Tests for bounded FIFO `MetricBatcher`, `LogBatcher`, drop policies, partialSuccess
+/// accounting, and `Telemetry.flush_all` over `http.Client.Stub`.
+namespace vitals
+
+priv fn test_metric(name: str, val: i64) -> Metric {
+    Metric.sum(
+        name,
+        [NumberDataPoint.int(1_700_000_000_000_000_000u64, val, [])],
+        .Cumulative,
+        true,
+        "",
+        "{item}",
+    )
+}
+
+priv fn test_log(body: str) -> LogRecord {
+    LogRecord.info(1_700_000_000_000_000_000u64, body, [])
+}
+
+test "metric batcher enforces max_queue_size with drop_newest and drop_oldest" {
+    let newest_cfg: BatcherConfig = BatcherConfig {
+        max_queue_size: 2u64,
+        max_export_batch_size: 2u64,
+        scheduled_delay_ms: 1000u64,
+        export_timeout_ms: 5000u64,
+        drop_policy: .DropNewest,
+    }
+    let bn: MetricBatcher = MetricBatcher.new(newest_cfg)
+    assert bn.is_empty()
+    assert bn.record(test_metric("m1", 1i64))
+    assert bn.push(test_metric("m2", 2i64))
+    assert !bn.record(test_metric("m3", 3i64))
+    assert bn.len() == 2u64
+    let st_n: otel.BatchStats = bn.stats()
+    assert st_n.enqueued == 2u64
+    assert st_n.dropped == 1u64
+    assert st_n.queued == 2u64
+
+    let taken_n: Vec<Metric> = bn.take_batch(500u64)
+    assert taken_n.len() == 2u64
+    assert taken_n[0].name == "m1"
+    assert taken_n[1].name == "m2"
+    assert bn.is_empty()
+
+    let oldest_cfg: BatcherConfig = BatcherConfig {
+        max_queue_size: 2u64,
+        max_export_batch_size: 1u64,
+        scheduled_delay_ms: 1000u64,
+        export_timeout_ms: 5000u64,
+        drop_policy: .DropOldest,
+    }
+    let bo: MetricBatcher = MetricBatcher.new(oldest_cfg)
+    assert bo.record(test_metric("a", 1i64))
+    assert bo.record(test_metric("b", 2i64))
+    assert bo.record(test_metric("c", 3i64))
+    assert bo.len() == 2u64
+    let st_o: otel.BatchStats = bo.stats()
+    assert st_o.enqueued == 3u64
+    assert st_o.dropped == 1u64
+
+    let out: Vec<Metric> = []
+    let n1: u64 = bo.take_batch_into(100u64, mut out)
+    assert n1 == 1u64
+    assert out[0].name == "b"
+    let n2: u64 = bo.take_batch_into(200u64, mut out)
+    assert n2 == 1u64
+    assert out[1].name == "c"
+    assert bo.is_empty()
+}
+
+test "log batcher shutdown rejects new records and drains remaining" {
+    let cfg: BatcherConfig = BatcherConfig {
+        max_queue_size: 4u64,
+        max_export_batch_size: 2u64,
+        scheduled_delay_ms: 500u64,
+        export_timeout_ms: 5000u64,
+        drop_policy: .DropNewest,
+    }
+    let b: LogBatcher = LogBatcher.new(cfg)
+    assert b.record(test_log("first"))
+    assert b.record(test_log("second"))
+    let drained: Vec<LogRecord> = b.shutdown()
+    assert b.is_shutdown()
+    assert drained.len() == 2u64
+    assert !b.record(test_log("after-shutdown"))
+    let st: otel.BatchStats = b.stats()
+    assert st.enqueued == 2u64
+    assert st.dropped == 1u64
+    assert st.queued == 0u64
+}
+
+test "flush_metrics and flush_logs account for partialSuccess rejections" {
+    let m_resp: Vec<u8> = encode_export_metrics_response_for_test(1i64, "bad metric")
+    let l_resp: Vec<u8> = encode_export_logs_response_for_test(2i64, "bad logs")
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics" }, 200u16, http.ClientHeaders.new(), move m_resp))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/logs" }, 200u16, http.ClientHeaders.new(), move l_resp))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub),
+    } {
+        let tel: Telemetry = Telemetry.new(
+            otel.Resource.with_service_name("batch-svc"),
+            otel.Scope.new("batch.test", "1.0.0"),
+        )
+        let mb: MetricBatcher = MetricBatcher.new(BatcherConfig {
+            max_queue_size: 10u64,
+            max_export_batch_size: 10u64,
+            scheduled_delay_ms: 1000u64,
+            export_timeout_ms: 5000u64,
+            drop_policy: .DropNewest,
+        })
+        let _ = mb.record(test_metric("m1", 1i64))
+        let _ = mb.record(test_metric("m2", 2i64))
+        let _ = mb.record(test_metric("m3", 3i64))
+
+        let lb: LogBatcher = LogBatcher.new(BatcherConfig {
+            max_queue_size: 10u64,
+            max_export_batch_size: 10u64,
+            scheduled_delay_ms: 1000u64,
+            export_timeout_ms: 5000u64,
+            drop_policy: .DropNewest,
+        })
+        let _ = lb.record(test_log("l1"))
+        let _ = lb.record(test_log("l2"))
+        let _ = lb.record(test_log("l3"))
+        let _ = lb.record(test_log("l4"))
+
+        let ms: otel.BatchStats = tel.flush_metrics(mut mb)?
+        assert ms.enqueued == 3u64
+        assert ms.exported == 2u64
+        assert ms.rejected == 1u64
+        assert ms.export_errors == 0u64
+        assert ms.queued == 0u64
+
+        let ls: otel.BatchStats = tel.flush_logs(mut lb)?
+        assert ls.enqueued == 4u64
+        assert ls.exported == 2u64
+        assert ls.rejected == 2u64
+        assert ls.export_errors == 0u64
+        assert ls.queued == 0u64
+
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "flush_all exports spans, metrics, and logs across multiple batches over stub" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/traces" }, 200u16, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics" }, 200u16, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/logs" }, 200u16, http.ClientHeaders.new(), []))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub),
+    } {
+        let res: otel.Resource = otel.Resource.with_service_name("all-signals")
+        let sc: otel.Scope = otel.Scope.new("vitals.batch", "1.0.0")
+        let tel: Telemetry = Telemetry.new(res.clone(), sc)
+
+        let spans: otel.BatchProcessor = otel.BatchProcessor.new(res.clone(), otel.BatchConfig {
+            max_queue_size: 10u64,
+            max_export_batch_size: 2u64,
+            scheduled_delay_ms: 1000u64,
+            export_timeout_ms: 5000u64,
+        })
+        let tracer: otel.Tracer = otel.Tracer.seeded(otel.TracerConfig { scope: otel.Scope.new("vitals.batch", "1.0.0") }, 42u64)
+        let s1: otel.Span = tracer.start_root("op1", 100u64)
+        let _ = spans.end_span(move s1, 200u64)
+
+        let mb: MetricBatcher = MetricBatcher.new(BatcherConfig {
+            max_queue_size: 10u64,
+            max_export_batch_size: 2u64,
+            scheduled_delay_ms: 1000u64,
+            export_timeout_ms: 5000u64,
+            drop_policy: .DropNewest,
+        })
+        let _ = mb.record(test_metric("m1", 1i64))
+        let _ = mb.record(test_metric("m2", 2i64))
+        let _ = mb.record(test_metric("m3", 3i64))
+
+        let lb: LogBatcher = LogBatcher.new(BatcherConfig {
+            max_queue_size: 10u64,
+            max_export_batch_size: 2u64,
+            scheduled_delay_ms: 1000u64,
+            export_timeout_ms: 5000u64,
+            drop_policy: .DropNewest,
+        })
+        let _ = lb.record(test_log("l1"))
+        let _ = lb.record(test_log("l2"))
+
+        let (ss, ms, ls): (otel.BatchStats, otel.BatchStats, otel.BatchStats) =
+            tel.flush_all(mut spans, mut mb, mut lb)?
+
+        assert ss.exported == 1u64
+        assert ms.exported == 3u64
+        assert ls.exported == 2u64
+        // 1 trace batch + 2 metric batches (2 + 1) + 1 log batch = 4 HTTP calls
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
+test "flush_metrics records export_errors when collector returns 500" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics" }, 500u16, http.ClientHeaders.new(), []))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub),
+    } {
+        let cfg: TelemetryConfig = TelemetryConfig.default()
+        cfg.metrics.max_retries = 0u32
+        let tel: Telemetry = Telemetry.new(
+            otel.Resource.with_service_name("err-svc"),
+            otel.Scope.new("err.test", "1.0.0"),
+            move cfg,
+        )
+        let mb: MetricBatcher = MetricBatcher.new(BatcherConfig.default())
+        let _ = mb.record(test_metric("m1", 1i64))
+        let _ = mb.record(test_metric("m2", 2i64))
+
+        let res: Result<otel.BatchStats, otel.Error> = try { tel.flush_metrics(mut mb)? }
+        assert res is .Err(otel.Error.Http { .. })
+        let st: otel.BatchStats = mb.stats()
+        assert st.export_errors == 2u64
+        assert st.exported == 0u64
+    }
+}
+
+priv fn encode_export_metrics_response_for_test(rejected: i64, msg: str) -> Vec<u8> {
+    let ps_w: proto.Writer = proto.Writer.new()
+    ps_w.int64(1u32, rejected)
+    ps_w.string(2u32, msg)
+    let ps_bytes: Vec<u8> = ps_w.finish()
+    let resp_w: proto.Writer = proto.Writer.new()
+    resp_w.message(1u32, ps_bytes.view_of())
+    resp_w.finish()
+}
+
+priv fn encode_export_logs_response_for_test(rejected: i64, msg: str) -> Vec<u8> {
+    let ps_w: proto.Writer = proto.Writer.new()
+    ps_w.int64(1u32, rejected)
+    ps_w.string(2u32, msg)
+    let ps_bytes: Vec<u8> = ps_w.finish()
+    let resp_w: proto.Writer = proto.Writer.new()
+    resp_w.message(1u32, ps_bytes.view_of())
+    resp_w.finish()
+}

@@ -190,6 +190,9 @@ Generic `OTEL_EXPORTER_OTLP_ENDPOINT` automatically appends `/v1/traces`, `/v1/m
 | [`src/logs_proto.blood`](src/logs_proto.blood) | `encode_export_logs_request{,_into}`, `encode_logs_proto{,_into}`, `decode_export_logs_request`, `decode_export_logs_response` |
 | [`src/logs_json.blood`](src/logs_json.blood) | `encode_export_logs_json{,_into}`, `encode_logs_json{,_into}`, `decode_export_logs_response_json` |
 | [`src/http.blood`](src/http.blood) | `DEFAULT_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`, `normalize_{traces,metrics,logs}_endpoint`, `default_{traces,metrics,logs}_config`, `{traces,metrics,logs}_config_from_env`, `TelemetryConfig`, `MetricsExporter`, `LogsExporter`, `Telemetry` |
+| [`src/batch.blood`](src/batch.blood) | `DropPolicy`, `BatcherConfig`, `MetricBatcher`, `LogBatcher` (`record`/`push`, `take_batch_into`, `drain_all`, `shutdown`, `stats`), `flush_metrics`, `flush_logs`, `flush_all`, and `Telemetry.flush_{spans,metrics,logs,all}` |
+| [`src/meter.blood`](src/meter.blood) | `default_histogram_bounds`, `Meter` (`counter`, `up_down_counter`, `gauge`, `histogram`, `collect`), `Counter` (`add`, `inc`), `UpDownCounter` (`add`, `inc`, `dec`), `GaugeInstrument` (`set`), `HistogramInstrument` (`record`) |
+| [`src/http_trace.blood`](src/http_trace.blood) | `extract_http_trace_context`, `extract_trace_context_pairs`, `inject_http_trace_headers`, `inject_http_trace_request`, `default_http_duration_bounds_ms`, `HttpClientInstruments`, `record_http_client_metrics`, `LogRecord.with_active_span`, `trace_log_record` |
 
 ## Development
 

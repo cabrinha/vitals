@@ -1,0 +1,106 @@
+/// Tests for in-process `Meter`, `Counter`, `UpDownCounter`, `GaugeInstrument`,
+/// `HistogramInstrument`, and OTLP protobuf round-trip of collected metrics.
+namespace vitals
+
+test "meter counter, up-down counter, and gauge aggregate by attribute set" {
+    let m: Meter = Meter.new(1_700_000_000_000_000_000u64)
+    let reqs: Counter = m.counter("http.requests", "Total requests", "{request}")
+    let inflight: UpDownCounter = m.up_down_counter("http.inflight", "In-flight requests", "{request}")
+    let temp: GaugeInstrument = m.gauge("cpu.temp", "CPU temperature", "Cel")
+
+    let a_get: Vec<otel.Attribute> = [otel.Attribute.str("method", "GET"), otel.Attribute.int("status", 200i64)]
+    let a_get_rev: Vec<otel.Attribute> = [otel.Attribute.int("status", 200i64), otel.Attribute.str("method", "GET")]
+
+    reqs.inc(mut m, a_get)
+    reqs.add(mut m, 4i64, a_get_rev)
+    // Negative increments are ignored on monotonic counters
+    reqs.add(mut m, -3i64, a_get)
+
+    inflight.inc(mut m)
+    inflight.add(mut m, 4i64)
+    inflight.dec(mut m)
+    inflight.add(mut m, -10i64)
+
+    temp.set(mut m, 55.5, [otel.Attribute.str("core", "0")])
+    temp.set(mut m, 61.25, [otel.Attribute.str("core", "0")])
+
+    let metrics: Vec<Metric> = m.collect(1_700_000_010_000_000_000u64)
+    assert metrics.len() == 3u64
+
+    match metrics[0].data {
+        .Sum(s) => {
+            assert s.is_monotonic
+            assert s.data_points.len() == 1u64
+            assert s.data_points[0].value == .Some(.Int(5i64))
+        },
+        _ => assert false,
+    }
+
+    match metrics[1].data {
+        .Sum(s) => {
+            assert !s.is_monotonic
+            assert s.data_points.len() == 1u64
+            assert s.data_points[0].value == .Some(.Int(-6i64))
+        },
+        _ => assert false,
+    }
+
+    match metrics[2].data {
+        .Gauge(g) => {
+            assert g.data_points.len() == 1u64
+            assert g.data_points[0].value == .Some(.Float(61.25))
+        },
+        _ => assert false,
+    }
+}
+
+test "meter histogram tracks bucket counts, min, max, sum, and round-trips via OTLP protobuf" {
+    let m: Meter = Meter.new(1_700_000_000_000_000_000u64)
+    let h: HistogramInstrument = m.histogram(
+        "http.duration",
+        [10.0, 50.0, 100.0],
+        "Request latency",
+        "ms",
+    )
+
+    h.record(mut m, 5.0)
+    h.record(mut m, 10.0)
+    h.record(mut m, 25.0)
+    h.record(mut m, 100.0)
+    h.record(mut m, 250.0)
+
+    let collected: Vec<Metric> = m.collect(1_700_000_005_000_000_000u64)
+    assert collected.len() == 1u64
+
+    match collected[0].data {
+        .Histogram(hist) => {
+            assert hist.data_points.len() == 1u64
+            let dp: HistogramDataPoint = hist.data_points[0].clone()
+            assert dp.count == 5u64
+            assert dp.sum == .Some(390.0)
+            assert dp.min == .Some(5.0)
+            assert dp.max == .Some(250.0)
+            assert dp.explicit_bounds == [10.0, 50.0, 100.0]
+            assert dp.bucket_counts == [2u64, 1u64, 1u64, 1u64]
+        },
+        _ => assert false,
+    }
+
+    let res: otel.Resource = otel.Resource.with_service_name("meter-svc")
+    let sc: otel.Scope = otel.Scope.new("meter.test", "1.0.0")
+    let wire: Vec<u8> = encode_metrics_proto(res, sc, collected.view_of())
+    let decoded: ExportMetricsRequest = decode_export_metrics_request(wire.view_of())?
+    assert decoded.resource_metrics.len() == 1u64
+    assert decoded.resource_metrics[0].scope_metrics.len() == 1u64
+    assert decoded.resource_metrics[0].scope_metrics[0].metrics == collected
+}
+
+test "meter collect omits instruments with no recorded series" {
+    let m: Meter = Meter.new()
+    let _unused: Counter = m.counter("unused.counter")
+    let used: Counter = m.counter("used.counter")
+    used.inc(mut m)
+    let out: Vec<Metric> = m.collect(123u64)
+    assert out.len() == 1u64
+    assert out[0].name == "used.counter"
+}

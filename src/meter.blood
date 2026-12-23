@@ -1,0 +1,544 @@
+/// In-process OpenTelemetry Meter / Instrument SDK producing `Metric` snapshots ready for
+/// `Telemetry.export_metrics(...)`.
+///
+/// Instruments (`Counter`, `UpDownCounter`, `GaugeInstrument`, `HistogramInstrument`) are
+/// lightweight `Copy` handles bound to a `Meter`, so recording never needs locks or refcounts.
+namespace vitals
+
+/// Default explicit histogram bucket boundaries (seconds-scale latency buckets).
+pub fn default_histogram_bounds() -> Vec<f64> {
+    [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+}
+
+priv fn is_nan_f64(x: f64) -> bool {
+    x != x
+}
+
+priv fn push_attr_value_key(v: otel.AttrValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Str(s) => {
+            out.push_str("s:")
+            out.push_u64(s.len())
+            out.push_byte(58u8)
+            out.push_str(s)
+        },
+        .Bool(b) => {
+            out.push_str(if b { "b:1" } else { "b:0" })
+        },
+        .Int(i) => {
+            out.push_str("i:")
+            out.push_i64(i)
+        },
+        .Float(f) => {
+            out.push_str("f:")
+            out.push_str(std.text.show(f))
+        },
+        .Bytes(bs) => {
+            out.push_str("x:")
+            out.push_u64(bs.len())
+            out.push_byte(58u8)
+            out.push_bytes(bs.view_of())
+        },
+        .StrArray(arr) => {
+            out.push_str("as:")
+            out.push_u64(arr.len())
+            for item in arr {
+                out.push_byte(44u8)
+                out.push_u64(item.len())
+                out.push_byte(58u8)
+                out.push_str(item)
+            }
+        },
+        .BoolArray(arr) => {
+            out.push_str("ab:")
+            out.push_u64(arr.len())
+            for item in arr {
+                out.push_byte(if item { 49u8 } else { 48u8 })
+            }
+        },
+        .IntArray(arr) => {
+            out.push_str("ai:")
+            out.push_u64(arr.len())
+            for item in arr {
+                out.push_byte(44u8)
+                out.push_i64(item)
+            }
+        },
+        .FloatArray(arr) => {
+            out.push_str("af:")
+            out.push_u64(arr.len())
+            for item in arr {
+                out.push_byte(44u8)
+                out.push_str(std.text.show(item))
+            }
+        },
+    }
+}
+
+priv fn attribute_set_key(attrs: [otel.Attribute]) -> str {
+    if attrs.len() == 0u64 {
+        return ""
+    }
+    let parts: Vec<str> = []
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    for attr in attrs {
+        buf.clear()
+        buf.push_u64(attr.key.len())
+        buf.push_byte(58u8)
+        buf.push_str(attr.key)
+        buf.push_byte(61u8)
+        push_attr_value_key(attr.value, mut buf)
+        let part: str = buf.to_str() ?? ""
+        parts.push(move part)
+    }
+    parts.sort()
+    std.text.join(parts, "|")
+}
+
+priv fn clone_attrs(attrs: [otel.Attribute]) -> Vec<otel.Attribute> {
+    let out: Vec<otel.Attribute> = []
+    for attr in attrs {
+        out.push(attr.clone())
+    }
+    out
+}
+
+priv struct IntSeries {
+    priv key: str,
+    priv attributes: Vec<otel.Attribute>,
+    priv value: i64,
+}
+
+priv struct FloatSeries {
+    priv key: str,
+    priv attributes: Vec<otel.Attribute>,
+    priv value: f64,
+}
+
+priv struct HistogramSeries {
+    priv key: str,
+    priv attributes: Vec<otel.Attribute>,
+    priv count: u64,
+    priv sum: f64,
+    priv min: Option<f64>,
+    priv max: Option<f64>,
+    priv bucket_counts: Vec<u64>,
+}
+
+priv struct CounterState {
+    priv name: str,
+    priv description: str,
+    priv unit: str,
+    priv series: Vec<IntSeries>,
+}
+
+priv struct UpDownCounterState {
+    priv name: str,
+    priv description: str,
+    priv unit: str,
+    priv series: Vec<IntSeries>,
+}
+
+priv struct GaugeState {
+    priv name: str,
+    priv description: str,
+    priv unit: str,
+    priv series: Vec<FloatSeries>,
+}
+
+priv struct HistogramState {
+    priv name: str,
+    priv description: str,
+    priv unit: str,
+    priv explicit_bounds: Vec<f64>,
+    priv series: Vec<HistogramSeries>,
+}
+
+priv fn add_int_series(mut list: Vec<IntSeries>, delta: i64, attributes: [otel.Attribute]) {
+    let key: str = attribute_set_key(attributes)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            list[i].value = list[i].value.saturating_add(delta)
+            return
+        }
+        i += 1u64
+    }
+    list.push(IntSeries {
+        key: move key,
+        attributes: clone_attrs(attributes),
+        value: delta,
+    })
+}
+
+priv fn set_float_series(mut list: Vec<FloatSeries>, value: f64, attributes: [otel.Attribute]) {
+    let key: str = attribute_set_key(attributes)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            list[i].value = value
+            return
+        }
+        i += 1u64
+    }
+    list.push(FloatSeries {
+        key: move key,
+        attributes: clone_attrs(attributes),
+        value,
+    })
+}
+
+priv fn bucket_index(bounds: [f64], value: f64) -> u64 {
+    let i: u64 = 0u64
+    while i < bounds.len() {
+        if value <= bounds[i] {
+            return i
+        }
+        i += 1u64
+    }
+    bounds.len()
+}
+
+priv fn record_histogram_series(
+    mut list: Vec<HistogramSeries>,
+    bounds: [f64],
+    value: f64,
+    attributes: [otel.Attribute],
+) {
+    let key: str = attribute_set_key(attributes)
+    let idx: u64 = bucket_index(bounds, value)
+    let nan: bool = is_nan_f64(value)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            list[i].count = list[i].count.saturating_add(1u64)
+            list[i].sum = list[i].sum + value
+            if !nan {
+                match list[i].min {
+                    .Some(cur_min) => {
+                        if value < cur_min {
+                            list[i].min = .Some(value)
+                        }
+                    },
+                    .None => {
+                        list[i].min = .Some(value)
+                    },
+                }
+                match list[i].max {
+                    .Some(cur_max) => {
+                        if value > cur_max {
+                            list[i].max = .Some(value)
+                        }
+                    },
+                    .None => {
+                        list[i].max = .Some(value)
+                    },
+                }
+            }
+            if idx < list[i].bucket_counts.len() {
+                list[i].bucket_counts[idx] = list[i].bucket_counts[idx].saturating_add(1u64)
+            }
+            return
+        }
+        i += 1u64
+    }
+    let counts: Vec<u64> = []
+    let b: u64 = 0u64
+    while b <= bounds.len() {
+        counts.push(if b == idx { 1u64 } else { 0u64 })
+        b += 1u64
+    }
+    let min_val: Option<f64> = if nan { .None } else { .Some(value) }
+    let max_val: Option<f64> = if nan { .None } else { .Some(value) }
+    list.push(HistogramSeries {
+        key: move key,
+        attributes: clone_attrs(attributes),
+        count: 1u64,
+        sum: value,
+        min: min_val,
+        max: max_val,
+        bucket_counts: move counts,
+    })
+}
+
+/// Handle for a monotonic integer counter registered on a `Meter`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct Counter {
+    priv index: u64,
+}
+
+/// Handle for a non-monotonic integer up-down counter registered on a `Meter`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct UpDownCounter {
+    priv index: u64,
+}
+
+/// Handle for a floating-point gauge instrument registered on a `Meter`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct GaugeInstrument {
+    priv index: u64,
+}
+
+/// Handle for an explicit-bucket floating-point histogram instrument registered on a `Meter`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct HistogramInstrument {
+    priv index: u64,
+}
+
+/// In-process OpenTelemetry Meter holding counters, up-down counters, gauges, and histograms.
+pub struct Meter {
+    priv start_time_unix_nano: u64,
+    priv counters: Vec<CounterState>,
+    priv up_down_counters: Vec<UpDownCounterState>,
+    priv gauges: Vec<GaugeState>,
+    priv histograms: Vec<HistogramState>,
+}
+
+/// Creates a new `Meter` with optional `start_time_unix_nano` applied to collected data points.
+pub fn Meter.new(start_time_unix_nano: u64 = 0u64) -> Meter {
+    Meter {
+        start_time_unix_nano,
+        counters: [],
+        up_down_counters: [],
+        gauges: [],
+        histograms: [],
+    }
+}
+
+/// Registers a monotonic integer `Counter` on `m`.
+pub fn Meter.counter(
+    mut m: Meter,
+    name: str,
+    description: str = "",
+    unit: str = "",
+) -> Counter {
+    let index: u64 = m.counters.len()
+    m.counters.push(CounterState {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        series: [],
+    })
+    Counter { index }
+}
+
+/// Registers a non-monotonic integer `UpDownCounter` on `m`.
+pub fn Meter.up_down_counter(
+    mut m: Meter,
+    name: str,
+    description: str = "",
+    unit: str = "",
+) -> UpDownCounter {
+    let index: u64 = m.up_down_counters.len()
+    m.up_down_counters.push(UpDownCounterState {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        series: [],
+    })
+    UpDownCounter { index }
+}
+
+/// Registers a floating-point `GaugeInstrument` on `m`.
+pub fn Meter.gauge(
+    mut m: Meter,
+    name: str,
+    description: str = "",
+    unit: str = "",
+) -> GaugeInstrument {
+    let index: u64 = m.gauges.len()
+    m.gauges.push(GaugeState {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        series: [],
+    })
+    GaugeInstrument { index }
+}
+
+/// Registers an explicit-bucket `HistogramInstrument` on `m`.
+/// `explicit_bounds` should be sorted ascending; defaults to `default_histogram_bounds()`.
+pub fn Meter.histogram(
+    mut m: Meter,
+    name: str,
+    move explicit_bounds: Vec<f64> = default_histogram_bounds(),
+    description: str = "",
+    unit: str = "",
+) -> HistogramInstrument {
+    let index: u64 = m.histograms.len()
+    m.histograms.push(HistogramState {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        explicit_bounds: move explicit_bounds,
+        series: [],
+    })
+    HistogramInstrument { index }
+}
+
+/// Adds a non-negative `value` to `c` on `meter` (negative values are ignored per monotonic counter semantics).
+pub fn Counter.add(
+    c: Counter,
+    mut meter: Meter,
+    value: i64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if value < 0i64 || c.index >= meter.counters.len() {
+        return
+    }
+    add_int_series(mut meter.counters[c.index].series, value, attributes.view_of())
+}
+
+/// Increments `c` by `1` on `meter`.
+pub fn Counter.inc(
+    c: Counter,
+    mut meter: Meter,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    c.add(mut meter, 1i64, attributes)
+}
+
+/// Adds any signed `value` (positive, zero, or negative) to `c` on `meter`.
+pub fn UpDownCounter.add(
+    c: UpDownCounter,
+    mut meter: Meter,
+    value: i64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if c.index >= meter.up_down_counters.len() {
+        return
+    }
+    add_int_series(mut meter.up_down_counters[c.index].series, value, attributes.view_of())
+}
+
+/// Increments `c` by `1` on `meter`.
+pub fn UpDownCounter.inc(
+    c: UpDownCounter,
+    mut meter: Meter,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    c.add(mut meter, 1i64, attributes)
+}
+
+/// Decrements `c` by `1` on `meter`.
+pub fn UpDownCounter.dec(
+    c: UpDownCounter,
+    mut meter: Meter,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    c.add(mut meter, -1i64, attributes)
+}
+
+/// Sets the instantaneous value of gauge `g` on `meter`.
+pub fn GaugeInstrument.set(
+    g: GaugeInstrument,
+    mut meter: Meter,
+    value: f64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if g.index >= meter.gauges.len() {
+        return
+    }
+    set_float_series(mut meter.gauges[g.index].series, value, attributes.view_of())
+}
+
+/// Records an observation `value` into histogram `h` on `meter`.
+pub fn HistogramInstrument.record(
+    h: HistogramInstrument,
+    mut meter: Meter,
+    value: f64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if h.index >= meter.histograms.len() {
+        return
+    }
+    record_histogram_series(
+        mut meter.histograms[h.index].series,
+        meter.histograms[h.index].explicit_bounds.view_of(),
+        value,
+        attributes.view_of(),
+    )
+}
+
+/// Collects a snapshot of all instruments that have recorded at least one series into `Vec<Metric>`,
+/// ready for `Telemetry.export_metrics(...)`.
+pub fn Meter.collect(
+    m: Meter,
+    time_unix_nano: u64,
+    temporality: AggregationTemporality = .Cumulative,
+) -> Vec<Metric> {
+    let out: Vec<Metric> = []
+
+    for c in m.counters {
+        if c.series.len() == 0u64 {
+            continue
+        }
+        let points: Vec<NumberDataPoint> = []
+        for s in c.series {
+            points.push(NumberDataPoint.int(
+                time_unix_nano,
+                s.value,
+                clone_attrs(s.attributes.view_of()),
+                m.start_time_unix_nano,
+            ))
+        }
+        out.push(Metric.sum(c.name, move points, temporality, true, c.description, c.unit))
+    }
+
+    for u in m.up_down_counters {
+        if u.series.len() == 0u64 {
+            continue
+        }
+        let points: Vec<NumberDataPoint> = []
+        for s in u.series {
+            points.push(NumberDataPoint.int(
+                time_unix_nano,
+                s.value,
+                clone_attrs(s.attributes.view_of()),
+                m.start_time_unix_nano,
+            ))
+        }
+        out.push(Metric.sum(u.name, move points, temporality, false, u.description, u.unit))
+    }
+
+    for g in m.gauges {
+        if g.series.len() == 0u64 {
+            continue
+        }
+        let points: Vec<NumberDataPoint> = []
+        for s in g.series {
+            points.push(NumberDataPoint.float(
+                time_unix_nano,
+                s.value,
+                clone_attrs(s.attributes.view_of()),
+                m.start_time_unix_nano,
+            ))
+        }
+        out.push(Metric.gauge(g.name, move points, g.description, g.unit))
+    }
+
+    for h in m.histograms {
+        if h.series.len() == 0u64 {
+            continue
+        }
+        let points: Vec<HistogramDataPoint> = []
+        for s in h.series {
+            points.push(HistogramDataPoint {
+                attributes: clone_attrs(s.attributes.view_of()),
+                start_time_unix_nano: m.start_time_unix_nano,
+                time_unix_nano,
+                count: s.count,
+                sum: .Some(s.sum),
+                bucket_counts: s.bucket_counts.clone(),
+                explicit_bounds: h.explicit_bounds.clone(),
+                exemplars: [],
+                flags: 0u32,
+                min: s.min,
+                max: s.max,
+            })
+        }
+        out.push(Metric.histogram(h.name, move points, temporality, h.description, h.unit))
+    }
+
+    out
+}

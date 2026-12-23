@@ -1,0 +1,520 @@
+/// Bounded FIFO batching and flushing processors for OpenTelemetry Metrics (`MetricBatcher`)
+/// and Logs (`LogBatcher`), reusing `otel.BatchConfig` / `otel.BatchStats` accounting conventions.
+namespace vitals
+
+/// Overflow policy when a bounded batcher queue reaches `max_queue_size`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum DropPolicy {
+    DropNewest,
+    DropOldest,
+}
+
+/// Bounded batching configuration for `MetricBatcher` and `LogBatcher`.
+@derive(std.Eq, std.Show, Copy)
+pub struct BatcherConfig {
+    pub max_queue_size: u64 = otel.DEFAULT_MAX_QUEUE_SIZE,
+    pub max_export_batch_size: u64 = otel.DEFAULT_MAX_EXPORT_BATCH_SIZE,
+    pub scheduled_delay_ms: u64 = otel.DEFAULT_SCHEDULED_DELAY_MS,
+    pub export_timeout_ms: u64 = otel.DEFAULT_EXPORT_TIMEOUT_MS,
+    pub drop_policy: DropPolicy = .DropNewest,
+}
+
+/// Default `BatcherConfig` matching OTel SDK batching defaults (`DropNewest`).
+pub fn BatcherConfig.default() -> BatcherConfig {
+    BatcherConfig {}
+}
+
+/// Converts an `otel.BatchConfig` into a `BatcherConfig` with the given `drop_policy`.
+pub fn BatcherConfig.from_otel(
+    cfg: otel.BatchConfig,
+    drop_policy: DropPolicy = .DropNewest,
+) -> BatcherConfig {
+    BatcherConfig {
+        max_queue_size: cfg.max_queue_size,
+        max_export_batch_size: cfg.max_export_batch_size,
+        scheduled_delay_ms: cfg.scheduled_delay_ms,
+        export_timeout_ms: cfg.export_timeout_ms,
+        drop_policy,
+    }
+}
+
+priv fn clamp_rejected(raw: i64, sent: u64) -> u64 {
+    if raw <= 0i64 {
+        return 0u64
+    }
+    std.num.min<u64>(raw.to_u64(), sent)
+}
+
+// ---------------------------------------------------------------------------
+// MetricBatcher
+// ---------------------------------------------------------------------------
+
+/// Bounded FIFO batcher for `Metric` items (single-owner, zero lock overhead).
+/// Enforces `max_queue_size` according to `config.drop_policy` and tracks
+/// `enqueued`, `dropped`, `exported`, `rejected`, and `export_errors`.
+pub struct MetricBatcher {
+    pub config: BatcherConfig,
+    priv queue: std.VecDeque<Metric>,
+    priv last_flush_ms: u64,
+    priv enqueued: u64,
+    priv dropped: u64,
+    priv exported: u64,
+    priv rejected: u64,
+    priv export_errors: u64,
+    priv is_shutdown: bool,
+}
+
+/// Creates a new `MetricBatcher` with `config` (defaults to `BatcherConfig.default()`).
+pub fn MetricBatcher.new(config: BatcherConfig = BatcherConfig.default()) -> MetricBatcher {
+    MetricBatcher {
+        config,
+        queue: std.VecDeque.new<Metric>(),
+        last_flush_ms: 0u64,
+        enqueued: 0u64,
+        dropped: 0u64,
+        exported: 0u64,
+        rejected: 0u64,
+        export_errors: 0u64,
+        is_shutdown: false,
+    }
+}
+
+/// Number of queued metrics waiting to be flushed.
+pub fn MetricBatcher.len(b: MetricBatcher) -> u64 {
+    b.queue.len()
+}
+
+/// Whether the queue has no pending metrics.
+pub fn MetricBatcher.is_empty(b: MetricBatcher) -> bool {
+    b.queue.is_empty()
+}
+
+/// Whether `shutdown` has been called on `b`.
+pub fn MetricBatcher.is_shutdown(b: MetricBatcher) -> bool {
+    b.is_shutdown
+}
+
+/// Returns a copy of the current accounting snapshot.
+pub fn MetricBatcher.stats(b: MetricBatcher) -> otel.BatchStats {
+    otel.BatchStats {
+        enqueued: b.enqueued,
+        dropped: b.dropped,
+        exported: b.exported,
+        rejected: b.rejected,
+        export_errors: b.export_errors,
+        queued: b.queue.len(),
+    }
+}
+
+/// Returns `true` when the batch size or scheduled delay threshold has been reached.
+pub fn MetricBatcher.should_flush(b: MetricBatcher, now_ms: u64) -> bool {
+    let qlen: u64 = b.queue.len()
+    if qlen == 0u64 {
+        return false
+    }
+    if b.config.max_export_batch_size > 0u64 && qlen >= b.config.max_export_batch_size {
+        return true
+    }
+    now_ms.saturating_sub(b.last_flush_ms) >= b.config.scheduled_delay_ms
+}
+
+/// Enqueues `metric`, returning `true` if queued or `false` if dropped due to shutdown,
+/// zero capacity, or `DropNewest` overflow.
+pub fn MetricBatcher.record(mut b: MetricBatcher, move metric: Metric) -> bool {
+    if b.is_shutdown || b.config.max_queue_size == 0u64 {
+        b.dropped += 1u64
+        return false
+    }
+    if b.queue.len() >= b.config.max_queue_size {
+        match b.config.drop_policy {
+            .DropNewest => {
+                b.dropped += 1u64
+                return false
+            },
+            .DropOldest => {
+                let _ = b.queue.pop_front()
+                b.dropped += 1u64
+                b.queue.push_back(move metric)
+                b.enqueued += 1u64
+                return true
+            },
+        }
+    }
+    b.queue.push_back(move metric)
+    b.enqueued += 1u64
+    true
+}
+
+/// Alias for `MetricBatcher.record`.
+pub fn MetricBatcher.push(mut b: MetricBatcher, move metric: Metric) -> bool {
+    b.record(move metric)
+}
+
+/// Moves up to `max_items` queued metrics into `out`, returning the number moved.
+pub fn MetricBatcher.take_batch_up_to_into(
+    mut b: MetricBatcher,
+    now_ms: u64,
+    max_items: u64,
+    mut out: Vec<Metric>,
+) -> u64 {
+    let taken: u64 = 0u64
+    while taken < max_items {
+        match b.queue.pop_front() {
+            .Some(item) => {
+                out.push(move item)
+                taken += 1u64
+            },
+            .None => break,
+        }
+    }
+    b.last_flush_ms = now_ms
+    taken
+}
+
+/// Moves up to `config.max_export_batch_size` queued metrics into `out`, returning the number moved.
+pub fn MetricBatcher.take_batch_into(
+    mut b: MetricBatcher,
+    now_ms: u64,
+    mut out: Vec<Metric>,
+) -> u64 {
+    let cap: u64 = if b.config.max_export_batch_size == 0u64 {
+        b.queue.len()
+    } else {
+        b.config.max_export_batch_size
+    }
+    b.take_batch_up_to_into(now_ms, cap, mut out)
+}
+
+/// Takes up to `config.max_export_batch_size` queued metrics as a new `Vec<Metric>`.
+pub fn MetricBatcher.take_batch(mut b: MetricBatcher, now_ms: u64) -> Vec<Metric> {
+    let out: Vec<Metric> = []
+    let _ = b.take_batch_into(now_ms, mut out)
+    out
+}
+
+/// Drains all queued metrics into a new `Vec<Metric>` in FIFO order.
+pub fn MetricBatcher.drain_all(mut b: MetricBatcher) -> Vec<Metric> {
+    let out: Vec<Metric> = []
+    loop {
+        match b.queue.pop_front() {
+            .Some(item) => out.push(move item),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Records a completed export, clamping `rejected` to `sent` so `exported + rejected == sent`.
+pub fn MetricBatcher.record_export_ok(mut b: MetricBatcher, sent: u64, rejected: u64) {
+    let clamped_rej: u64 = std.num.min<u64>(rejected, sent)
+    b.exported += sent - clamped_rej
+    b.rejected += clamped_rej
+}
+
+/// Records a failed export attempt for `failed_items` metrics.
+pub fn MetricBatcher.record_export_error(mut b: MetricBatcher, failed_items: u64) {
+    b.export_errors += failed_items
+}
+
+/// Marks `b` as shut down (rejecting future `record`/`push` calls) and returns all remaining metrics.
+pub fn MetricBatcher.shutdown(mut b: MetricBatcher) -> Vec<Metric> {
+    b.is_shutdown = true
+    b.drain_all()
+}
+
+// ---------------------------------------------------------------------------
+// LogBatcher
+// ---------------------------------------------------------------------------
+
+/// Bounded FIFO batcher for `LogRecord` items (single-owner, zero lock overhead).
+/// Enforces `max_queue_size` according to `config.drop_policy` and tracks
+/// `enqueued`, `dropped`, `exported`, `rejected`, and `export_errors`.
+pub struct LogBatcher {
+    pub config: BatcherConfig,
+    priv queue: std.VecDeque<LogRecord>,
+    priv last_flush_ms: u64,
+    priv enqueued: u64,
+    priv dropped: u64,
+    priv exported: u64,
+    priv rejected: u64,
+    priv export_errors: u64,
+    priv is_shutdown: bool,
+}
+
+/// Creates a new `LogBatcher` with `config` (defaults to `BatcherConfig.default()`).
+pub fn LogBatcher.new(config: BatcherConfig = BatcherConfig.default()) -> LogBatcher {
+    LogBatcher {
+        config,
+        queue: std.VecDeque.new<LogRecord>(),
+        last_flush_ms: 0u64,
+        enqueued: 0u64,
+        dropped: 0u64,
+        exported: 0u64,
+        rejected: 0u64,
+        export_errors: 0u64,
+        is_shutdown: false,
+    }
+}
+
+/// Number of queued log records waiting to be flushed.
+pub fn LogBatcher.len(b: LogBatcher) -> u64 {
+    b.queue.len()
+}
+
+/// Whether the queue has no pending log records.
+pub fn LogBatcher.is_empty(b: LogBatcher) -> bool {
+    b.queue.is_empty()
+}
+
+/// Whether `shutdown` has been called on `b`.
+pub fn LogBatcher.is_shutdown(b: LogBatcher) -> bool {
+    b.is_shutdown
+}
+
+/// Returns a copy of the current accounting snapshot.
+pub fn LogBatcher.stats(b: LogBatcher) -> otel.BatchStats {
+    otel.BatchStats {
+        enqueued: b.enqueued,
+        dropped: b.dropped,
+        exported: b.exported,
+        rejected: b.rejected,
+        export_errors: b.export_errors,
+        queued: b.queue.len(),
+    }
+}
+
+/// Returns `true` when the batch size or scheduled delay threshold has been reached.
+pub fn LogBatcher.should_flush(b: LogBatcher, now_ms: u64) -> bool {
+    let qlen: u64 = b.queue.len()
+    if qlen == 0u64 {
+        return false
+    }
+    if b.config.max_export_batch_size > 0u64 && qlen >= b.config.max_export_batch_size {
+        return true
+    }
+    now_ms.saturating_sub(b.last_flush_ms) >= b.config.scheduled_delay_ms
+}
+
+/// Enqueues `record`, returning `true` if queued or `false` if dropped due to shutdown,
+/// zero capacity, or `DropNewest` overflow.
+pub fn LogBatcher.record(mut b: LogBatcher, move record: LogRecord) -> bool {
+    if b.is_shutdown || b.config.max_queue_size == 0u64 {
+        b.dropped += 1u64
+        return false
+    }
+    if b.queue.len() >= b.config.max_queue_size {
+        match b.config.drop_policy {
+            .DropNewest => {
+                b.dropped += 1u64
+                return false
+            },
+            .DropOldest => {
+                let _ = b.queue.pop_front()
+                b.dropped += 1u64
+                b.queue.push_back(move record)
+                b.enqueued += 1u64
+                return true
+            },
+        }
+    }
+    b.queue.push_back(move record)
+    b.enqueued += 1u64
+    true
+}
+
+/// Alias for `LogBatcher.record`.
+pub fn LogBatcher.push(mut b: LogBatcher, move record: LogRecord) -> bool {
+    b.record(move record)
+}
+
+/// Moves up to `max_items` queued log records into `out`, returning the number moved.
+pub fn LogBatcher.take_batch_up_to_into(
+    mut b: LogBatcher,
+    now_ms: u64,
+    max_items: u64,
+    mut out: Vec<LogRecord>,
+) -> u64 {
+    let taken: u64 = 0u64
+    while taken < max_items {
+        match b.queue.pop_front() {
+            .Some(item) => {
+                out.push(move item)
+                taken += 1u64
+            },
+            .None => break,
+        }
+    }
+    b.last_flush_ms = now_ms
+    taken
+}
+
+/// Moves up to `config.max_export_batch_size` queued log records into `out`, returning the number moved.
+pub fn LogBatcher.take_batch_into(
+    mut b: LogBatcher,
+    now_ms: u64,
+    mut out: Vec<LogRecord>,
+) -> u64 {
+    let cap: u64 = if b.config.max_export_batch_size == 0u64 {
+        b.queue.len()
+    } else {
+        b.config.max_export_batch_size
+    }
+    b.take_batch_up_to_into(now_ms, cap, mut out)
+}
+
+/// Takes up to `config.max_export_batch_size` queued log records as a new `Vec<LogRecord>`.
+pub fn LogBatcher.take_batch(mut b: LogBatcher, now_ms: u64) -> Vec<LogRecord> {
+    let out: Vec<LogRecord> = []
+    let _ = b.take_batch_into(now_ms, mut out)
+    out
+}
+
+/// Drains all queued log records into a new `Vec<LogRecord>` in FIFO order.
+pub fn LogBatcher.drain_all(mut b: LogBatcher) -> Vec<LogRecord> {
+    let out: Vec<LogRecord> = []
+    loop {
+        match b.queue.pop_front() {
+            .Some(item) => out.push(move item),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Records a completed export, clamping `rejected` to `sent` so `exported + rejected == sent`.
+pub fn LogBatcher.record_export_ok(mut b: LogBatcher, sent: u64, rejected: u64) {
+    let clamped_rej: u64 = std.num.min<u64>(rejected, sent)
+    b.exported += sent - clamped_rej
+    b.rejected += clamped_rej
+}
+
+/// Records a failed export attempt for `failed_items` log records.
+pub fn LogBatcher.record_export_error(mut b: LogBatcher, failed_items: u64) {
+    b.export_errors += failed_items
+}
+
+/// Marks `b` as shut down (rejecting future `record`/`push` calls) and returns all remaining log records.
+pub fn LogBatcher.shutdown(mut b: LogBatcher) -> Vec<LogRecord> {
+    b.is_shutdown = true
+    b.drain_all()
+}
+
+// ---------------------------------------------------------------------------
+// Flushing helpers & Telemetry shutdown methods
+// ---------------------------------------------------------------------------
+
+/// Flushes all queued spans from `spans` via `tel.traces`.
+pub fn Telemetry.flush_spans(
+    mut tel: Telemetry,
+    mut spans: otel.BatchProcessor,
+) -> otel.BatchStats needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    tel.traces.flush_all(mut spans)?
+}
+
+/// Exports all queued batches from `batcher` using `tel.metrics`, updating
+/// `exported`/`rejected`/`export_errors` accounting (including OTLP `partialSuccess` rejections).
+pub fn Telemetry.flush_metrics(
+    mut tel: Telemetry,
+    mut batcher: MetricBatcher,
+) -> otel.BatchStats needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    let buf: Vec<Metric> = []
+    while !batcher.is_empty() {
+        buf.clear()
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let sent: u64 = batcher.take_batch_into(now_ms, mut buf)
+        if sent == 0u64 {
+            break
+        }
+        let res: Result<ExportMetricsResponse, otel.Error> = try {
+            tel.export_metrics(buf.view_of())?
+        }
+        match move res {
+            .Ok(resp) => {
+                let rej: u64 = match resp.partial_success {
+                    .Some(ps) => clamp_rejected(ps.rejected_data_points, sent),
+                    .None => 0u64,
+                }
+                batcher.record_export_ok(sent, rej)
+            },
+            .Err(err) => {
+                batcher.record_export_error(sent)
+                fail err
+            },
+        }
+    }
+    batcher.stats()
+}
+
+/// Exports all queued batches from `batcher` using `tel.logs`, updating
+/// `exported`/`rejected`/`export_errors` accounting (including OTLP `partialSuccess` rejections).
+pub fn Telemetry.flush_logs(
+    mut tel: Telemetry,
+    mut batcher: LogBatcher,
+) -> otel.BatchStats needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    let buf: Vec<LogRecord> = []
+    while !batcher.is_empty() {
+        buf.clear()
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let sent: u64 = batcher.take_batch_into(now_ms, mut buf)
+        if sent == 0u64 {
+            break
+        }
+        let res: Result<ExportLogsResponse, otel.Error> = try {
+            tel.export_logs(buf.view_of())?
+        }
+        match move res {
+            .Ok(resp) => {
+                let rej: u64 = match resp.partial_success {
+                    .Some(ps) => clamp_rejected(ps.rejected_log_records, sent),
+                    .None => 0u64,
+                }
+                batcher.record_export_ok(sent, rej)
+            },
+            .Err(err) => {
+                batcher.record_export_error(sent)
+                fail err
+            },
+        }
+    }
+    batcher.stats()
+}
+
+/// Flushes all queued spans, metrics, and log records in order for clean shutdown.
+/// Returns `(span_stats, metric_stats, log_stats)`.
+pub fn Telemetry.flush_all(
+    mut tel: Telemetry,
+    mut spans: otel.BatchProcessor,
+    mut metrics: MetricBatcher,
+    mut logs: LogBatcher,
+) -> (otel.BatchStats, otel.BatchStats, otel.BatchStats) needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    let span_stats: otel.BatchStats = tel.flush_spans(mut spans)?
+    let metric_stats: otel.BatchStats = tel.flush_metrics(mut metrics)?
+    let log_stats: otel.BatchStats = tel.flush_logs(mut logs)?
+    (span_stats, metric_stats, log_stats)
+}
+
+/// Free-function wrapper for `Telemetry.flush_metrics`.
+pub fn flush_metrics(
+    mut tel: Telemetry,
+    mut batcher: MetricBatcher,
+) -> otel.BatchStats needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    tel.flush_metrics(mut batcher)?
+}
+
+/// Free-function wrapper for `Telemetry.flush_logs`.
+pub fn flush_logs(
+    mut tel: Telemetry,
+    mut batcher: LogBatcher,
+) -> otel.BatchStats needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    tel.flush_logs(mut batcher)?
+}
+
+/// Free-function wrapper for `Telemetry.flush_all`.
+pub fn flush_all(
+    mut tel: Telemetry,
+    mut spans: otel.BatchProcessor,
+    mut metrics: MetricBatcher,
+    mut logs: LogBatcher,
+) -> (otel.BatchStats, otel.BatchStats, otel.BatchStats) needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    tel.flush_all(mut spans, mut metrics, mut logs)?
+}

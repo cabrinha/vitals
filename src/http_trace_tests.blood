@@ -1,0 +1,105 @@
+/// Tests for W3C HTTP trace context propagation, `record_http_client_metrics`,
+/// and trace-correlated log record helpers.
+namespace vitals
+
+priv fn test_span_context() -> otel.SpanContext {
+    let tid: otel.TraceId = otel.TraceId.from_halves(0x0af7651916cd43ddu64, 0x8448eb211c80319cu64)
+    let sid: otel.SpanId = otel.SpanId.from_u64(0xb7ad6b7169203331u64)
+    let ts: otel.TraceState = otel.TraceState.empty()
+    let _ = try { ts.insert("congo", "t61rcWkgMzE")? }
+    otel.SpanContext {
+        trace_id: tid,
+        span_id: sid,
+        trace_flags: otel.TraceFlags.sampled(),
+        is_remote: false,
+        trace_state: move ts,
+    }
+}
+
+test "http traceparent and tracestate inject and extract round-trip" {
+    let ctx: otel.SpanContext = test_span_context()
+    let req0: http.ClientRequest = http.ClientRequest.get("https://example.test/api")
+    let req: http.ClientRequest = inject_http_trace_request(move req0, ctx)?
+
+    let extracted: Option<otel.SpanContext> = extract_http_trace_context(req.headers)
+    let .Some(got) = extracted else {
+        assert false
+        return
+    }
+    assert got.trace_id == ctx.trace_id
+    assert got.span_id == ctx.span_id
+    assert got.is_sampled()
+    assert got.trace_state.get("congo") == .Some("t61rcWkgMzE")
+
+    let pairs: Vec<(str, str)> = []
+    for entry in req.headers.entries() {
+        let val: str = std.text.from_utf8_slice(entry.value.view_of())?
+        pairs.push((entry.name.clone(), move val))
+    }
+    let from_pairs: Option<otel.SpanContext> = extract_trace_context_pairs(pairs.view_of())
+    let .Some(got_pairs) = from_pairs else {
+        assert false
+        return
+    }
+    assert got_pairs.trace_id == ctx.trace_id
+    assert got_pairs.span_id == ctx.span_id
+}
+
+test "extract_trace_context handles missing and invalid headers gracefully" {
+    let empty_headers: http.ClientHeaders = http.ClientHeaders.new()
+    assert extract_http_trace_context(empty_headers).is_none()
+
+    let bad_pairs: Vec<(str, str)> = [("TraceParent", "not-a-valid-traceparent")]
+    assert extract_trace_context_pairs(bad_pairs.view_of()).is_none()
+
+    let missing_pairs: Vec<(str, str)> = [("X-Request-Id", "abc")]
+    assert extract_trace_context_pairs(missing_pairs.view_of()).is_none()
+}
+
+test "record_http_client_metrics records count and duration histogram" {
+    let m: Meter = Meter.new()
+    let http_inst: HttpClientInstruments = HttpClientInstruments.new(mut m)
+    record_http_client_metrics(mut m, http_inst, "GET", 200u16, 42.5)
+    record_http_client_metrics(mut m, http_inst, "GET", 200u16, 12.0)
+
+    let collected: Vec<Metric> = m.collect(1_700_000_000_000_000_000u64)
+    assert collected.len() == 2u64
+    assert collected[0].name == "http.client.request.count"
+    assert collected[1].name == "http.client.request.duration"
+
+    match collected[0].data {
+        .Sum(s) => {
+            assert s.is_monotonic
+            assert s.data_points.len() == 1u64
+            assert s.data_points[0].value == .Some(.Int(2i64))
+        },
+        _ => assert false,
+    }
+    match collected[1].data {
+        .Histogram(h) => {
+            assert h.data_points.len() == 1u64
+            assert h.data_points[0].count == 2u64
+            assert h.data_points[0].sum == .Some(54.5)
+            assert h.data_points[0].min == .Some(12.0)
+            assert h.data_points[0].max == .Some(42.5)
+        },
+        _ => assert false,
+    }
+}
+
+test "LogRecord.with_active_span and trace_log_record attach span context" {
+    let tracer: otel.Tracer = otel.Tracer.seeded(otel.TracerConfig { scope: otel.Scope.new("http.trace", "1.0.0") }, 99u64)
+    let span: otel.Span = tracer.start_root("GET /orders", 1_000u64)
+    let ctx: otel.SpanContext = span.context.clone()
+
+    let rec1: LogRecord = LogRecord.info(2_000u64, "handling request").with_active_span(span)
+    assert rec1.trace_id == ctx.trace_id
+    assert rec1.span_id == ctx.span_id
+    assert rec1.flags == ctx.trace_flags.raw.to_u32()
+
+    let rec2: LogRecord = trace_log_record(3_000u64, .Warn, "slow query", ctx, [otel.Attribute.int("ms", 250i64)], "db.slow")
+    assert rec2.trace_id == ctx.trace_id
+    assert rec2.span_id == ctx.span_id
+    assert rec2.severity_number == .Warn
+    assert rec2.event_name == "db.slow"
+}
