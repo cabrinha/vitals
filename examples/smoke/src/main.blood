@@ -1,0 +1,104 @@
+/// Live OTLP/HTTP smoke test for `vitals` (traces, metrics, logs over protobuf, json, and gzip).
+///
+/// Expects an OTLP/HTTP collector listening on `http://127.0.0.1:4318` (e.g.
+/// `otel/opentelemetry-collector:0.123.0` with `examples/smoke/otel-collector.yaml`).
+namespace vitals_smoke
+
+priv fn out_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    let result: Result<(), otel.Error> = provide {
+        http.DnsLookup,
+        http.ClientFetch(fetch_cfg),
+    } {
+        try {
+            run()?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+    }
+    match result {
+        .Ok(_) => 0u8,
+        .Err(err) => {
+            out_line("vitals_smoke FAILED: ${err}")
+            1u8
+        },
+    }
+}
+
+priv fn send_all(protocol: otel.OtlpProtocol, gzip: bool, label: str) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { otel.Error } {
+    let start_ns: u64 = std.time.wall_ns().to_u64()
+    let now_ns: u64 = start_ns + 5_000_000u64
+    let resource = otel.Resource.new([
+        otel.Attribute.str("service.name", "vitals-smoke"),
+        otel.Attribute.str("smoke.protocol", label),
+    ])
+    let scope = otel.Scope.new("vitals.smoke", "0.2.3")
+
+    let tcfg = otel.OtlpHttpConfig { endpoint: "http://127.0.0.1:4318/v1/traces", protocol, ..vitals.default_traces_config() }
+    let mcfg = otel.OtlpHttpConfig { endpoint: "http://127.0.0.1:4318/v1/metrics", protocol, ..vitals.default_metrics_config() }
+    let lcfg = otel.OtlpHttpConfig { endpoint: "http://127.0.0.1:4318/v1/logs", protocol, ..vitals.default_logs_config() }
+    if gzip {
+        tcfg.compression = .Gzip
+        mcfg.compression = .Gzip
+        lcfg.compression = .Gzip
+    }
+
+    let tel = vitals.Telemetry.new(
+        move resource,
+        scope.clone(),
+        vitals.TelemetryConfig { traces: tcfg, metrics: mcfg, logs: lcfg },
+    )
+
+    let tid: otel.TraceId = otel.TraceId.from_halves(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+    let sid: otel.SpanId = otel.SpanId.from_u64(0x1122_3344_5566_7788u64)
+    let span: otel.SpanData = otel.SpanData {
+        context: otel.SpanContext {
+            trace_id: tid,
+            span_id: sid,
+            trace_flags: otel.TraceFlags { raw: 1u8 },
+            is_remote: false,
+            trace_state: otel.TraceState.empty(),
+        },
+        name: "smoke.export",
+        kind: .Server,
+        start_time_unix_nano: start_ns,
+        end_time_unix_nano: now_ns,
+        scope: scope.clone(),
+    }
+
+    let metric = vitals.Metric.sum(
+        "smoke.requests.total",
+        [vitals.NumberDataPoint.int(now_ns, 1i64, [otel.Attribute.str("smoke.protocol", label)], start_ns)],
+        .Cumulative,
+        true,
+        "Live smoke test counter",
+        "{request}",
+    )
+
+    let log_rec = vitals.LogRecord.info(
+        now_ns,
+        "live vitals smoke test (${label})",
+        [otel.Attribute.str("smoke.protocol", label)],
+    ).with_span_context(span.context)
+
+    let _ = tel.export_spans([move span])?
+    let _ = tel.export_metrics([move metric])?
+    let _ = tel.export_logs([move log_rec])?
+    out_line("vitals_smoke [${label}] exported traces + metrics + logs OK")
+}
+
+priv fn run() needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { otel.Error } {
+    send_all(.Protobuf, false, "protobuf")?
+    send_all(.Json, false, "json")?
+    send_all(.Protobuf, true, "protobuf-gzip")?
+    send_all(.Json, true, "json-gzip")?
+    out_line("vitals_smoke OK")
+}

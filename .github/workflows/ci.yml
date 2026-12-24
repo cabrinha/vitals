@@ -8,14 +8,24 @@ on:
 
 jobs:
   check:
-    name: Check, lint & test
+    name: Check, lint, bandage & test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Clang
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - name: Verify package version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          pkg_ver="$(sed -n 's/.*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n1)"
+          if [ "$tag_ver" != "$pkg_ver" ]; then
+            echo "Tag version ($tag_ver) does not match package.blood version ($pkg_ver)"
+            exit 1
+          fi
+
+      - name: Install Clang & lld
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
 
       - name: Install Blood
         run: |
@@ -41,3 +51,78 @@ jobs:
 
       - name: Test (release)
         run: blood test --release
+
+      - name: Cache bandage binary
+        id: bandage-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/bandage-bin
+          key: bandage-blood-0.0.21-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build bandage
+        if: steps.bandage-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/anveld-dev/bandage.git /tmp/bandage-src
+          cd /tmp/bandage-src
+          blood pkg fetch
+          blood build --release -o /tmp/bandage-bin
+
+      - name: Run bandage
+        run: |
+          /tmp/bandage-bin
+          /tmp/bandage-bin complexity
+
+  integration:
+    name: Integration (OTel Collector)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh \
+            | sh -s -- --version v0.0.21
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Start OTel Collector
+        run: |
+          docker run -d --name otel-collector \
+            -p 127.0.0.1:4318:4318 \
+            -v "$PWD/examples/smoke/otel-collector.yaml:/etc/otel/config.yaml:ro" \
+            otel/opentelemetry-collector:0.123.0 \
+            --config=/etc/otel/config.yaml
+          sleep 3
+
+      - name: Run vitals smoke test against collector
+        run: |
+          cd examples/smoke
+          blood pkg fetch
+          blood build --release -o /tmp/vitals_smoke
+          /tmp/vitals_smoke
+
+      - name: Verify collector received all signals
+        run: |
+          logs="$(docker logs otel-collector 2>&1)"
+          echo "$logs" | tail -n 60
+          echo "$logs" | grep -q "smoke.export"
+          echo "$logs" | grep -q "smoke.requests.total"
+          echo "$logs" | grep -q "protobuf-gzip"
+          echo "$logs" | grep -q "json-gzip"
+
+  release:
+    name: GitHub Release
+    needs: [check, integration]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
