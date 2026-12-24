@@ -273,6 +273,8 @@ priv fn decode_any_value_into(
                 }
             },
             6u32 => {
+                // `kvlist_value` is unsupported by `otel.AttrValue`; advance past the nested
+                // message boundary without corrupting sibling fields.
                 let _ = r.child(data, f)?
                 out = .None
             },
@@ -283,6 +285,10 @@ priv fn decode_any_value_into(
     out
 }
 
+/// Converts decoded `ArrayValue` elements into a homogeneous `otel.AttrValue` array.
+/// `otel.AttrValue` has homogeneous array variants only (`BoolArray`, `IntArray`,
+/// `FloatArray`, `StrArray`), so mixed/heterogeneous or unsupported elements return `.None`
+/// instead of silently dropping entries.
 priv fn collect_typed_array(items: [otel.AttrValue]) -> Option<otel.AttrValue> {
     if items.len() == 0u64 {
         return .Some(.StrArray([]))
@@ -291,28 +297,32 @@ priv fn collect_typed_array(items: [otel.AttrValue]) -> Option<otel.AttrValue> {
         .Bool(_) => {
             let out: Vec<bool> = Vec.with_capacity<bool>(items.len())
             for item in items {
-                if item is .Bool(b) { out.push(b) }
+                let .Bool(b) = item else { return .None }
+                out.push(b)
             }
             .Some(.BoolArray(move out))
         },
         .Int(_) => {
             let out: Vec<i64> = Vec.with_capacity<i64>(items.len())
             for item in items {
-                if item is .Int(n) { out.push(n) }
+                let .Int(n) = item else { return .None }
+                out.push(n)
             }
             .Some(.IntArray(move out))
         },
         .Float(_) => {
             let out: Vec<f64> = Vec.with_capacity<f64>(items.len())
             for item in items {
-                if item is .Float(fv) { out.push(fv) }
+                let .Float(fv) = item else { return .None }
+                out.push(fv)
             }
             .Some(.FloatArray(move out))
         },
         .Str(_) => {
             let out: Vec<str> = Vec.with_capacity<str>(items.len())
             for item in items {
-                if item is .Str(s) { out.push(s.clone()) }
+                let .Str(s) = item else { return .None }
+                out.push(s.clone())
             }
             .Some(.StrArray(move out))
         },
@@ -325,9 +335,10 @@ priv fn decode_array_value(mut r: proto.Reader, data: [u8]) -> Option<otel.AttrV
     while r.next(data)? is .Some(f) {
         if f.number() == 1u32 {
             let sub: proto.Reader = r.child(data, f)?
-            if decode_any_value_into(mut sub, data, .None)? is .Some(v) {
-                items.push(move v)
+            let .Some(v) = decode_any_value_into(mut sub, data, .None)? else {
+                return .None
             }
+            items.push(move v)
         }
     }
     collect_typed_array(items.view_of())

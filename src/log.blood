@@ -206,10 +206,15 @@ pub fn LogRecord.fatal(
 }
 
 /// Correlates `record` with an active `otel.SpanContext` (`trace_id`, `span_id`, and W3C `trace_flags`).
+/// Only copies `trace_flags` when `ctx.is_valid()` so an invalid context never sets `flags` without IDs.
 pub fn LogRecord.with_span_context(move record: LogRecord, ctx: otel.SpanContext) -> LogRecord {
     record.trace_id = ctx.trace_id
     record.span_id = ctx.span_id
-    record.flags = ctx.trace_flags.raw.to_u32()
+    if ctx.is_valid() {
+        record.flags = ctx.trace_flags.raw.to_u32()
+    } else {
+        record.flags = 0u32
+    }
     move record
 }
 

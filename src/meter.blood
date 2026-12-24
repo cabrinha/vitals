@@ -10,10 +10,6 @@ pub fn default_histogram_bounds() -> Vec<f64> {
     [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
 }
 
-priv fn is_nan_f64(x: f64) -> bool {
-    x != x
-}
-
 priv fn push_attr_value_key(v: otel.AttrValue, mut out: std.bytes.Bytes) {
     match v {
         .Str(s) => {
@@ -199,18 +195,16 @@ priv fn bucket_index(bounds: [f64], value: f64) -> u64 {
     bounds.len()
 }
 
-priv fn update_histogram_series(mut s: HistogramSeries, value: f64, idx: u64, nan: bool) {
+priv fn update_histogram_series(mut s: HistogramSeries, value: f64, idx: u64) {
     s.count = s.count.saturating_add(1u64)
     s.sum = s.sum + value
-    if !nan {
-        s.min = match s.min {
-            .Some(cur_min) => .Some(if value < cur_min { value } else { cur_min }),
-            .None => .Some(value),
-        }
-        s.max = match s.max {
-            .Some(cur_max) => .Some(if value > cur_max { value } else { cur_max }),
-            .None => .Some(value),
-        }
+    s.min = match s.min {
+        .Some(cur_min) => .Some(if value < cur_min { value } else { cur_min }),
+        .None => .Some(value),
+    }
+    s.max = match s.max {
+        .Some(cur_max) => .Some(if value > cur_max { value } else { cur_max }),
+        .None => .Some(value),
     }
     if idx < s.bucket_counts.len() {
         s.bucket_counts[idx] = s.bucket_counts[idx].saturating_add(1u64)
@@ -235,24 +229,21 @@ priv fn record_histogram_series(
 ) {
     let key: str = attribute_set_key(attributes)
     let idx: u64 = bucket_index(bounds, value)
-    let nan: bool = is_nan_f64(value)
     let i: u64 = 0u64
     while i < list.len() {
         if list[i].key == key {
-            update_histogram_series(mut list[i], value, idx, nan)
+            update_histogram_series(mut list[i], value, idx)
             return
         }
         i += 1u64
     }
-    let min_val: Option<f64> = if nan { .None } else { .Some(value) }
-    let max_val: Option<f64> = if nan { .None } else { .Some(value) }
     list.push(HistogramSeries {
         key: move key,
         attributes: clone_attrs(attributes),
         count: 1u64,
         sum: value,
-        min: min_val,
-        max: max_val,
+        min: .Some(value),
+        max: .Some(value),
         bucket_counts: new_histogram_counts(bounds.len(), idx),
     })
 }
@@ -439,13 +430,14 @@ pub fn GaugeInstrument.set(
 }
 
 /// Records an observation `value` into histogram `h` on `meter`.
+/// Drops `NaN` and negative values per the OpenTelemetry Metrics API & SDK specification.
 pub fn HistogramInstrument.record(
     h: HistogramInstrument,
     mut meter: Meter,
     value: f64,
     attributes: Vec<otel.Attribute> = [],
 ) {
-    if h.index >= meter.histograms.len() {
+    if h.index >= meter.histograms.len() || value.is_nan() || value < 0.0 {
         return
     }
     record_histogram_series(
@@ -458,6 +450,9 @@ pub fn HistogramInstrument.record(
 
 /// Collects a snapshot of all instruments that have recorded at least one series into `Vec<Metric>`,
 /// ready for `Telemetry.export_metrics(...)`.
+///
+/// Does not reset accumulators. For `.Delta` temporality with non-overlapping intervals,
+/// use `Meter.collect_delta` or `Meter.collect_and_reset`.
 pub fn Meter.collect(
     m: Meter,
     time_unix_nano: u64,
@@ -537,4 +532,34 @@ pub fn Meter.collect(
     }
 
     out
+}
+
+/// Collects a snapshot of all recorded instruments and, when `temporality` is `.Delta`,
+/// clears counter, up-down counter, and histogram accumulators and advances
+/// `start_time_unix_nano` to `time_unix_nano` so successive delta intervals do not overlap.
+pub fn Meter.collect_and_reset(
+    mut m: Meter,
+    time_unix_nano: u64,
+    temporality: AggregationTemporality = .Delta,
+) -> Vec<Metric> {
+    let out: Vec<Metric> = m.collect(time_unix_nano, temporality)
+    if temporality is .Delta {
+        for c in mut m.counters {
+            c.series.clear()
+        }
+        for u in mut m.up_down_counters {
+            u.series.clear()
+        }
+        for h in mut m.histograms {
+            h.series.clear()
+        }
+        m.start_time_unix_nano = time_unix_nano
+    }
+    out
+}
+
+/// Collects a `.Delta` snapshot and resets delta accumulators (shorthand for
+/// `m.collect_and_reset(time_unix_nano, .Delta)`).
+pub fn Meter.collect_delta(mut m: Meter, time_unix_nano: u64) -> Vec<Metric> {
+    m.collect_and_reset(time_unix_nano, .Delta)
 }

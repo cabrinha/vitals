@@ -24,6 +24,14 @@ pub fn BatcherConfig.default() -> BatcherConfig {
     BatcherConfig {}
 }
 
+/// Default `BatcherConfig` for logs matching OTel `BatchLogRecordProcessor` defaults
+/// (`scheduled_delay_ms: 1000`, `DropNewest`).
+pub fn BatcherConfig.default_logs() -> BatcherConfig {
+    BatcherConfig {
+        scheduled_delay_ms: 1000u64,
+    }
+}
+
 /// Converts an `otel.BatchConfig` into a `BatcherConfig` with the given `drop_policy`.
 pub fn BatcherConfig.from_otel(
     cfg: otel.BatchConfig,
@@ -249,8 +257,8 @@ pub struct LogBatcher {
     priv is_shutdown: bool,
 }
 
-/// Creates a new `LogBatcher` with `config` (defaults to `BatcherConfig.default()`).
-pub fn LogBatcher.new(config: BatcherConfig = BatcherConfig.default()) -> LogBatcher {
+/// Creates a new `LogBatcher` with `config` (defaults to `BatcherConfig.default_logs()`).
+pub fn LogBatcher.new(config: BatcherConfig = BatcherConfig.default_logs()) -> LogBatcher {
     LogBatcher {
         config,
         queue: std.VecDeque.new<LogRecord>(),
@@ -403,8 +411,22 @@ pub fn Telemetry.flush_spans(
     tel.traces.flush_all(mut spans)?
 }
 
+priv fn count_metric_data_points(metrics: [Metric]) -> u64 {
+    let total: u64 = 0u64
+    for m in metrics {
+        match m.data {
+            .Empty => {},
+            .Gauge(g) => total += g.data_points.len(),
+            .Sum(s) => total += s.data_points.len(),
+            .Histogram(h) => total += h.data_points.len(),
+        }
+    }
+    total
+}
+
 /// Exports all queued batches from `batcher` using `tel.metrics`, updating
 /// `exported`/`rejected`/`export_errors` accounting (including OTLP `partialSuccess` rejections).
+/// Rejection and export accounting counts total metric data points across each flushed batch.
 pub fn Telemetry.flush_metrics(
     mut tel: Telemetry,
     mut batcher: MetricBatcher,
@@ -417,19 +439,20 @@ pub fn Telemetry.flush_metrics(
         if sent == 0u64 {
             break
         }
+        let data_points: u64 = count_metric_data_points(buf.view_of())
         let res: Result<ExportMetricsResponse, otel.Error> = try {
             tel.export_metrics(buf.view_of())?
         }
         match move res {
             .Ok(resp) => {
                 let rej: u64 = match resp.partial_success {
-                    .Some(ps) => clamp_rejected(ps.rejected_data_points, sent),
+                    .Some(ps) => clamp_rejected(ps.rejected_data_points, data_points),
                     .None => 0u64,
                 }
-                batcher.record_export_ok(sent, rej)
+                batcher.record_export_ok(data_points, rej)
             },
             .Err(err) => {
-                batcher.record_export_error(sent)
+                batcher.record_export_error(data_points)
                 fail err
             },
         }
@@ -485,19 +508,45 @@ pub fn Telemetry.flush_all(
     (span_stats, metric_stats, log_stats)
 }
 
+priv fn unwrap_flush_result(
+    move res: Result<otel.BatchStats, otel.Error>,
+    fallback: otel.BatchStats,
+    mut first_err: Option<otel.Error>,
+) -> otel.BatchStats {
+    match move res {
+        .Ok(s) => s,
+        .Err(e) => {
+            if first_err is .None {
+                first_err = .Some(move e)
+            }
+            fallback
+        },
+    }
+}
+
 /// Flushes all queued spans, metrics, and log records in order and marks all three batchers
-/// as shut down so subsequent records are rejected. Returns `(span_stats, metric_stats, log_stats)`.
+/// as shut down so subsequent records are rejected. Attempts all three flushes and shuts down
+/// all three batchers even if an earlier flush fails, returning the first error if any occurred.
 pub fn Telemetry.shutdown_all(
     mut tel: Telemetry,
     mut spans: otel.BatchProcessor,
     mut metrics: MetricBatcher,
     mut logs: LogBatcher,
 ) -> (otel.BatchStats, otel.BatchStats, otel.BatchStats) needs { http.Client, std.sys.Clock } fails { otel.Error } {
-    let stats: (otel.BatchStats, otel.BatchStats, otel.BatchStats) = tel.flush_all(mut spans, mut metrics, mut logs)?
+    let first_err: Option<otel.Error> = .None
+    let span_res: Result<otel.BatchStats, otel.Error> = try { tel.flush_spans(mut spans)? }
+    let span_stats: otel.BatchStats = unwrap_flush_result(move span_res, spans.stats(), mut first_err)
+    let metric_res: Result<otel.BatchStats, otel.Error> = try { tel.flush_metrics(mut metrics)? }
+    let metric_stats: otel.BatchStats = unwrap_flush_result(move metric_res, metrics.stats(), mut first_err)
+    let log_res: Result<otel.BatchStats, otel.Error> = try { tel.flush_logs(mut logs)? }
+    let log_stats: otel.BatchStats = unwrap_flush_result(move log_res, logs.stats(), mut first_err)
     let _ = spans.shutdown()
     let _ = metrics.shutdown()
     let _ = logs.shutdown()
-    stats
+    if move first_err is .Some(err) {
+        fail err
+    }
+    (span_stats, metric_stats, log_stats)
 }
 
 /// Free-function wrapper for `Telemetry.flush_metrics`.

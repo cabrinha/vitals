@@ -6,6 +6,12 @@ pub fn default_http_duration_bounds_ms() -> Vec<f64> {
     [1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 5000.0]
 }
 
+/// Default explicit histogram bucket boundaries (seconds) for HTTP request duration metrics
+/// matching OpenTelemetry stable HTTP semantic conventions.
+pub fn default_http_duration_bounds_s() -> Vec<f64> {
+    [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0]
+}
+
 /// Extracts a W3C `traceparent` / `tracestate` `otel.SpanContext` from `http.ClientHeaders`.
 pub fn extract_http_trace_context(headers: http.ClientHeaders) -> Option<otel.SpanContext> {
     otel.extract_trace_context(headers)
@@ -13,17 +19,25 @@ pub fn extract_http_trace_context(headers: http.ClientHeaders) -> Option<otel.Sp
 
 /// Extracts a W3C `traceparent` / `tracestate` `otel.SpanContext` from generic header `(name, value)` pairs.
 /// Header name matching is ASCII case-insensitive.
+/// Per W3C Trace Context / RFC 9110: multiple `traceparent` headers return `.None`, and multiple
+/// `tracestate` headers are joined in order with `","`.
 pub fn extract_trace_context_pairs(headers: [(str, str)]) -> Option<otel.SpanContext> {
     let traceparent: str = ""
     let tracestate: str = ""
     let has_tp: bool = false
     for pair in headers {
         let (name, value): (str, str) = pair
-        if !has_tp && std.text.eq_ignore_ascii_case(name, otel.HEADER_TRACEPARENT) {
+        if std.text.eq_ignore_ascii_case(name, otel.HEADER_TRACEPARENT) {
+            if has_tp {
+                return .None
+            }
             traceparent = value.clone()
             has_tp = true
-        } else if tracestate.is_empty() && std.text.eq_ignore_ascii_case(name, otel.HEADER_TRACESTATE) {
-            tracestate = value.clone()
+        } else if std.text.eq_ignore_ascii_case(name, otel.HEADER_TRACESTATE) {
+            if !tracestate.is_empty() {
+                tracestate.push(",")
+            }
+            tracestate.push(value)
         }
     }
     if !has_tp {
@@ -67,14 +81,15 @@ pub fn HttpClientInstruments.new(mut meter: Meter) -> HttpClientInstruments {
         ),
         request_duration_ms: meter.histogram(
             "http.client.request.duration",
-            default_http_duration_bounds_ms(),
+            default_http_duration_bounds_s(),
             "Outbound HTTP client request duration",
-            "ms",
+            "s",
         ),
     }
 }
 
-/// Records an HTTP client request count (`+1`) and duration observation (`duration_ms`)
+/// Records an HTTP client request count (`+1`) and duration observation (converted from
+/// `duration_ms` to seconds to match `http.client.request.duration` unit `"s"`)
 /// tagged with `http.request.method` and `http.response.status_code`.
 pub fn record_http_client_metrics(
     mut meter: Meter,
@@ -88,7 +103,7 @@ pub fn record_http_client_metrics(
         otel.Attribute.int("http.response.status_code", status.to_i64()),
     ]
     instruments.request_count.inc(mut meter, attrs)
-    instruments.request_duration_ms.record(mut meter, duration_ms, attrs)
+    instruments.request_duration_ms.record(mut meter, duration_ms / 1000.0, attrs)
 }
 
 /// Correlates `record` with an active `otel.Span`'s `SpanContext` (`trace_id`, `span_id`, `trace_flags`).

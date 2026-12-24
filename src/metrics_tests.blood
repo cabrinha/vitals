@@ -520,3 +520,113 @@ test "otlp http exporter exports metrics over protobuf, gzip, json, retries 429,
         assert http.ClientStubCtrl.request_count() == 3u64
     }
 }
+
+test "Retry-After honors values above max_backoff_ms and fails when exceeding timeout_ms" {
+    let h_long: http.ClientHeaders = http.ClientHeaders.new()
+    h_long.set("Retry-After", "5")?
+    let h_too_long: http.ClientHeaders = http.ClientHeaders.new()
+    h_too_long.set("Retry-After", "30")?
+
+    // Direct unit check: Retry-After is NOT clamped to max_backoff_ms (2000ms) and returns
+    // .None when exceeding timeout_ms (> 0).
+    let resp_long: http.ClientResponse = http.ClientResponse {
+        status: 429u16,
+        headers: h_long.clone(),
+        body: [],
+    }
+    assert resolve_retry_wait_ms(resp_long, 100u64, 10_000u64) == .Some(5000u64)
+    assert resolve_retry_wait_ms(resp_long, 100u64, 0u64) == .Some(5000u64)
+    let resp_too_long: http.ClientResponse = http.ClientResponse {
+        status: 429u16,
+        headers: h_too_long.clone(),
+        body: [],
+    }
+    assert resolve_retry_wait_ms(resp_too_long, 100u64, 10_000u64) is .None
+    assert resolve_retry_wait_ms(resp_too_long, 100u64, 0u64) == .Some(30_000u64)
+
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics-long" }, 429u16, move h_long, []))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics-too-long" }, 429u16, move h_too_long, []))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub),
+    } {
+        let res: otel.Resource = otel.Resource.with_service_name("ra-svc")
+        let sc: otel.Scope = otel.Scope.new("ra.test", "1.0.0")
+        let metrics: Vec<Metric> = [Metric.sum("m", [NumberDataPoint.int(1u64, 1i64)])]
+
+        // Retry-After: 5s > max_backoff_ms: 2s, <= timeout_ms: 10s -> retries once
+        let exp1: MetricsExporter = MetricsExporter.new(otel.OtlpHttpConfig {
+            endpoint: "http://collector.local:4318/v1/metrics-long",
+            protocol: .Protobuf,
+            initial_backoff_ms: 100u64,
+            max_backoff_ms: 2000u64,
+            timeout_ms: 10_000u64,
+            max_retries: 1u32,
+        })
+        let r1: Result<ExportMetricsResponse, otel.Error> = try {
+            exp1.export_metrics(res, sc, metrics.view_of())?
+        }
+        assert r1 is .Err(otel.Error.Http { status: 429u16, retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        // Retry-After: 30s > timeout_ms: 10s -> fails immediately without retrying early
+        http.ClientStubCtrl.clear_requests()
+        let exp2: MetricsExporter = MetricsExporter.new(otel.OtlpHttpConfig {
+            endpoint: "http://collector.local:4318/v1/metrics-too-long",
+            protocol: .Protobuf,
+            initial_backoff_ms: 100u64,
+            max_backoff_ms: 2000u64,
+            timeout_ms: 10_000u64,
+            max_retries: 3u32,
+        })
+        let r2: Result<ExportMetricsResponse, otel.Error> = try {
+            exp2.export_metrics(res, sc, metrics.view_of())?
+        }
+        assert r2 is .Err(otel.Error.Http { status: 429u16, retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "AnyValue protobuf decoder rejects heterogeneous arrays and skips kvlist_value cleanly" {
+    // Build ArrayValue containing an int64 followed by a string.
+    let e1_w: proto.Writer = proto.Writer.new()
+    e1_w.present_int64(3u32, 42i64)
+    let e2_w: proto.Writer = proto.Writer.new()
+    e2_w.present_string(1u32, "oops")
+    let arr_w: proto.Writer = proto.Writer.new()
+    arr_w.message(1u32, e1_w.finish().view_of())
+    arr_w.message(1u32, e2_w.finish().view_of())
+    let av_w: proto.Writer = proto.Writer.new()
+    av_w.message(5u32, arr_w.finish().view_of())
+    let av_bytes: Vec<u8> = av_w.finish()
+    let r: proto.Reader = proto.Reader.new(av_bytes.view_of(), proto.Options.standard())?
+    assert decode_any_value_into(mut r, av_bytes.view_of(), .None)? is .None
+
+    // Build Resource with a kvlist_value attribute followed by a valid string attribute.
+    let kv_inner_w: proto.Writer = proto.Writer.new()
+    kv_inner_w.string(1u32, "nested")
+    let kvlist_av_w: proto.Writer = proto.Writer.new()
+    kvlist_av_w.message(6u32, kv_inner_w.finish().view_of())
+    let bad_attr_w: proto.Writer = proto.Writer.new()
+    bad_attr_w.string(1u32, "bad")
+    bad_attr_w.message(2u32, kvlist_av_w.finish().view_of())
+
+    let ok_av_w: proto.Writer = proto.Writer.new()
+    ok_av_w.present_string(1u32, "good-val")
+    let ok_attr_w: proto.Writer = proto.Writer.new()
+    ok_attr_w.string(1u32, "ok")
+    ok_attr_w.message(2u32, ok_av_w.finish().view_of())
+
+    let res_w: proto.Writer = proto.Writer.new()
+    res_w.message(1u32, bad_attr_w.finish().view_of())
+    res_w.message(1u32, ok_attr_w.finish().view_of())
+    let res_bytes: Vec<u8> = res_w.finish()
+    let rr: proto.Reader = proto.Reader.new(res_bytes.view_of(), proto.Options.standard())?
+    let res: otel.Resource = otel.Resource.empty()
+    decode_resource_into(mut rr, res_bytes.view_of(), mut res)?
+    assert res.attributes.len() == 1u64
+    assert res.attributes[0].key == "ok"
+    assert res.attributes[0].value == .Str("good-val")
+}

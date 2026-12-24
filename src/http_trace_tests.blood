@@ -56,6 +56,28 @@ test "extract_trace_context handles missing and invalid headers gracefully" {
     assert extract_trace_context_pairs(missing_pairs.view_of()).is_none()
 }
 
+test "extract_trace_context_pairs rejects duplicate traceparent and joins multiple tracestate headers" {
+    let tp1: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    let tp2: str = "00-11111111111111111111111111111111-2222222222222222-01"
+    let dup_tp: Vec<(str, str)> = [
+        ("traceparent", tp1.clone()),
+        ("TraceParent", tp2),
+    ]
+    assert extract_trace_context_pairs(dup_tp.view_of()).is_none()
+
+    let multi_ts: Vec<(str, str)> = [
+        ("traceparent", tp1),
+        ("tracestate", "congo=t61rcWkgMzE"),
+        ("TraceState", "rojo=00f067aa0ba902b7"),
+    ]
+    let .Some(got) = extract_trace_context_pairs(multi_ts.view_of()) else {
+        assert false
+        return
+    }
+    assert got.trace_state.get("congo") == .Some("t61rcWkgMzE")
+    assert got.trace_state.get("rojo") == .Some("00f067aa0ba902b7")
+}
+
 test "record_http_client_metrics records count and duration histogram" {
     let m: Meter = Meter.new()
     let http_inst: HttpClientInstruments = HttpClientInstruments.new(mut m)
@@ -66,6 +88,7 @@ test "record_http_client_metrics records count and duration histogram" {
     assert collected.len() == 2u64
     assert collected[0].name == "http.client.request.count"
     assert collected[1].name == "http.client.request.duration"
+    assert collected[1].unit == "s"
 
     match collected[0].data {
         .Sum(s) => {
@@ -79,9 +102,14 @@ test "record_http_client_metrics records count and duration histogram" {
         .Histogram(h) => {
             assert h.data_points.len() == 1u64
             assert h.data_points[0].count == 2u64
-            assert h.data_points[0].sum == .Some(54.5)
-            assert h.data_points[0].min == .Some(12.0)
-            assert h.data_points[0].max == .Some(42.5)
+            assert h.data_points[0].explicit_bounds == default_http_duration_bounds_s()
+            assert h.data_points[0].min == .Some(0.012)
+            assert h.data_points[0].max == .Some(0.0425)
+            let .Some(sum) = h.data_points[0].sum else {
+                assert false
+                return
+            }
+            assert sum > 0.0544 && sum < 0.0546
         },
         _ => assert false,
     }

@@ -286,3 +286,87 @@ priv fn encode_export_logs_response_for_test(rejected: i64, msg: str) -> Vec<u8>
     resp_w.message(1u32, ps_bytes.view_of())
     resp_w.finish()
 }
+
+test "flush_metrics counts total data points when clamping rejected_data_points" {
+    let m_resp: Vec<u8> = encode_export_metrics_response_for_test(3i64, "bad points")
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics" }, 200u16, http.ClientHeaders.new(), move m_resp))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub),
+    } {
+        let tel: Telemetry = Telemetry.new(
+            otel.Resource.with_service_name("dp-svc"),
+            otel.Scope.new("dp.test", "1.0.0"),
+        )
+        let mb: MetricBatcher = MetricBatcher.new(BatcherConfig.default())
+        let multi: Metric = Metric.sum(
+            "http.reqs",
+            [
+                NumberDataPoint.int(1u64, 10i64, [otel.Attribute.str("a", "1")]),
+                NumberDataPoint.int(1u64, 20i64, [otel.Attribute.str("a", "2")]),
+                NumberDataPoint.int(1u64, 30i64, [otel.Attribute.str("a", "3")]),
+                NumberDataPoint.int(1u64, 40i64, [otel.Attribute.str("a", "4")]),
+                NumberDataPoint.int(1u64, 50i64, [otel.Attribute.str("a", "5")]),
+            ],
+            .Cumulative,
+            true,
+            "",
+            "{request}",
+        )
+        let _ = mb.record(move multi)
+        let ms: otel.BatchStats = tel.flush_metrics(mut mb)?
+        assert ms.exported == 2u64
+        assert ms.rejected == 3u64
+    }
+}
+
+test "shutdown_all attempts all three flushes and shuts down all batchers when spans fails" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/traces" }, 500u16, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics" }, 200u16, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/logs" }, 200u16, http.ClientHeaders.new(), []))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub),
+    } {
+        let res: otel.Resource = otel.Resource.with_service_name("shutdown-err")
+        let sc: otel.Scope = otel.Scope.new("vitals.batch", "1.0.0")
+        let cfg: TelemetryConfig = TelemetryConfig.default()
+        cfg.traces.max_retries = 0u32
+        let tel: Telemetry = Telemetry.new(res.clone(), sc, move cfg)
+
+        let spans: otel.BatchProcessor = otel.BatchProcessor.new(res.clone(), otel.BatchConfig.default())
+        let tracer: otel.Tracer = otel.Tracer.seeded(otel.TracerConfig { scope: otel.Scope.new("vitals.batch", "1.0.0") }, 9u64)
+        let s1: otel.Span = tracer.start_root("failing-span", 100u64)
+        let _ = spans.end_span(move s1, 200u64)
+
+        let mb: MetricBatcher = MetricBatcher.new(BatcherConfig.default())
+        let _ = mb.record(test_metric("m1", 1i64))
+
+        let lb: LogBatcher = LogBatcher.new()
+        assert lb.config.scheduled_delay_ms == 1000u64
+        let _ = lb.record(test_log("l1"))
+
+        let res_sd: Result<(otel.BatchStats, otel.BatchStats, otel.BatchStats), otel.Error> = try {
+            tel.shutdown_all(mut spans, mut mb, mut lb)?
+        }
+        assert res_sd is .Err(otel.Error.Http { status: 500u16, .. })
+        assert spans.is_shutdown()
+        assert mb.is_shutdown()
+        assert lb.is_shutdown()
+        assert mb.stats().exported == 1u64
+        assert lb.stats().exported == 1u64
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "LogBatcher defaults to 1000ms scheduled_delay_ms while MetricBatcher keeps default" {
+    let mb: MetricBatcher = MetricBatcher.new()
+    let lb: LogBatcher = LogBatcher.new()
+    assert mb.config.scheduled_delay_ms == otel.DEFAULT_SCHEDULED_DELAY_MS
+    assert lb.config.scheduled_delay_ms == 1000u64
+    assert BatcherConfig.default_logs().scheduled_delay_ms == 1000u64
+}

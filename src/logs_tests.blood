@@ -360,3 +360,17 @@ test "Telemetry round-trips all three signals over both http/protobuf and http/j
         }
     }
 }
+
+test "LogRecord.with_span_context does not set flags when SpanContext is invalid" {
+    let invalid_ctx: otel.SpanContext = otel.SpanContext {
+        trace_id: otel.TraceId.invalid(),
+        span_id: otel.SpanId.invalid(),
+        trace_flags: otel.TraceFlags.sampled(),
+        is_remote: false,
+        trace_state: otel.TraceState.empty(),
+    }
+    let rec: LogRecord = LogRecord.info(1_000u64, "no active span").with_span_context(invalid_ctx)
+    assert rec.trace_id == otel.TraceId.invalid()
+    assert rec.span_id == otel.SpanId.invalid()
+    assert rec.flags == 0u32
+}

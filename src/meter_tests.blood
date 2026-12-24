@@ -104,3 +104,67 @@ test "meter collect omits instruments with no recorded series" {
     assert out.len() == 1u64
     assert out[0].name == "used.counter"
 }
+
+test "meter collect_delta resets accumulators and advances start_time_unix_nano" {
+    let m: Meter = Meter.new(100u64)
+    let c: Counter = m.counter("reqs")
+    let u: UpDownCounter = m.up_down_counter("inflight")
+    let h: HistogramInstrument = m.histogram("lat", [1.0, 5.0])
+
+    c.add(mut m, 3i64)
+    u.add(mut m, -2i64)
+    h.record(mut m, 2.0)
+
+    let first: Vec<Metric> = m.collect_delta(200u64)
+    assert first.len() == 3u64
+    match first[0].data {
+        .Sum(s) => {
+            assert s.aggregation_temporality == .Delta
+            assert s.data_points[0].start_time_unix_nano == 100u64
+            assert s.data_points[0].time_unix_nano == 200u64
+            assert s.data_points[0].value == .Some(.Int(3i64))
+        },
+        _ => assert false,
+    }
+
+    // Immediate second delta snapshot has no stale series.
+    let empty: Vec<Metric> = m.collect_delta(250u64)
+    assert empty.len() == 0u64
+
+    // New recordings start at the previous delta timestamp (250).
+    c.add(mut m, 7i64)
+    let second: Vec<Metric> = m.collect_and_reset(300u64, .Delta)
+    assert second.len() == 1u64
+    match second[0].data {
+        .Sum(s) => {
+            assert s.data_points[0].start_time_unix_nano == 250u64
+            assert s.data_points[0].time_unix_nano == 300u64
+            assert s.data_points[0].value == .Some(.Int(7i64))
+        },
+        _ => assert false,
+    }
+}
+
+test "meter histogram drops negative and NaN observations" {
+    let m: Meter = Meter.new()
+    let h: HistogramInstrument = m.histogram("lat", [1.0, 5.0])
+
+    h.record(mut m, -1.0)
+    h.record(mut m, 0.0 / 0.0)
+    assert m.collect(100u64).len() == 0u64
+
+    h.record(mut m, 2.0)
+    h.record(mut m, -5.0)
+    h.record(mut m, 0.0 / 0.0)
+    let out: Vec<Metric> = m.collect(200u64)
+    assert out.len() == 1u64
+    match out[0].data {
+        .Histogram(hist) => {
+            assert hist.data_points[0].count == 1u64
+            assert hist.data_points[0].sum == .Some(2.0)
+            assert hist.data_points[0].min == .Some(2.0)
+            assert hist.data_points[0].max == .Some(2.0)
+        },
+        _ => assert false,
+    }
+}

@@ -248,9 +248,9 @@ priv fn is_otlp_retryable_client_error(err: http.ClientError) -> bool {
     }
 }
 
-priv fn parse_retry_after_ms(raw: str, max_ms: u64) -> Option<u64> {
+priv fn parse_retry_after_ms(raw: str) -> Option<u64> {
     let secs: u64 = http.parse_retry_after_secs(raw)?
-    .Some(std.num.min<u64>(secs.saturating_mul(1000u64), max_ms))
+    .Some(secs.saturating_mul(1000u64))
 }
 
 priv fn is_reserved_otlp_header(name: str) -> bool {
@@ -304,10 +304,17 @@ priv fn clone_bytes_vec(src: [u8]) -> Vec<u8> {
     v
 }
 
-priv fn retry_delay_ms(resp: http.ClientResponse, backoff_ms: u64, max_backoff_ms: u64) -> u64 {
+priv fn resolve_retry_wait_ms(
+    resp: http.ClientResponse,
+    backoff_ms: u64,
+    timeout_ms: u64,
+) -> Option<u64> {
     match resp.headers.get("Retry-After") {
-        .Some(ra) => parse_retry_after_ms(ra, max_backoff_ms) ?? backoff_ms,
-        .None => backoff_ms,
+        .Some(ra) => match parse_retry_after_ms(ra) {
+            .Some(ms) => if timeout_ms > 0u64 && ms > timeout_ms { .None } else { .Some(ms) },
+            .None => .Some(backoff_ms),
+        },
+        .None => .Some(backoff_ms),
     }
 }
 
@@ -361,7 +368,13 @@ priv fn send_otlp_bytes(
                 if !retryable || attempt >= config.max_retries {
                     fail_otlp_http("OTLP HTTP collector returned status ${resp.status}", resp.status, retryable)?
                 }
-                let wait_ms: u64 = retry_delay_ms(resp, backoff_ms, config.max_backoff_ms)
+                let .Some(wait_ms) = resolve_retry_wait_ms(resp, backoff_ms, config.timeout_ms) else {
+                    fail otel.Error.Http {
+                        detail: "OTLP HTTP collector returned status ${resp.status} with Retry-After exceeding timeout",
+                        status: resp.status,
+                        retryable,
+                    }
+                }
                 backoff_ms = sleep_and_next_backoff(wait_ms, backoff_ms, config.max_backoff_ms)
                 attempt += 1u32
             },
