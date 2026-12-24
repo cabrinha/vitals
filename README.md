@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/cabrinha/vitals/actions/workflows/ci.yml"><img src="https://github.com/cabrinha/vitals/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/blood-0.0.21-crimson" alt="Blood 0.0.21">
+  <img src="https://img.shields.io/badge/blood-0.0.22-crimson" alt="Blood 0.0.22">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT">
 </p>
 
