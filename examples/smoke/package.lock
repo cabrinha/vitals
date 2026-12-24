@@ -62,10 +62,10 @@ Lock {
     LockedDep {
       name: "vitals"
       url: "https://github.com/cabrinha/vitals.git"
-      version: "0.2.1"
-      ref: "refs/tags/v0.2.3"
-      commit: "c31f532f04931aa30b02a1d2a01d3fdc0ea7439a"
-      hash: "blake3:be10d12ca9f49f87396dae820c8a7b431d661cecf564cfeaef5112adad361479"
+      version: "0.2.4"
+      ref: "refs/tags/v0.2.4"
+      commit: "fdaa5e12ffdcf172fefafe43cfd93ce19268ac4d"
+      hash: "blake3:1949b7f6c8155c2a63b89ae170165ce3f613470bc5b70952057604250c0af9c5"
       deps: ["http", "otel", "proto"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     }
