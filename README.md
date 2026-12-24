@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="assets/logo.png" width="160" alt="vitals logo">
-</p>
-
-<h1 align="center">vitals</h1>
+<h1 align="center">
+  <img src="assets/lockup.png" width="480" alt="vitals">
+</h1>
 
 <p align="center">
   <a href="https://github.com/cabrinha/vitals/actions/workflows/ci.yml"><img src="https://github.com/cabrinha/vitals/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
