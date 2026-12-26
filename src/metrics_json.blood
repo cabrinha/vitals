@@ -159,6 +159,184 @@ priv fn json_push_histogram_data_point(mut out: std.bytes.Bytes, dp: HistogramDa
     out.push_byte(125u8)
 }
 
+priv fn json_push_exp_buckets(mut out: std.bytes.Bytes, b: ExponentialBuckets) {
+    out.push_byte(123u8)
+    let wrote: bool = false
+    if b.offset != 0i32 {
+        out.push_str("\"offset\":")
+        out.push_i64(b.offset.to_i64())
+        wrote = true
+    }
+    if b.bucket_counts.len() > 0u64 {
+        if wrote { out.push_byte(44u8) }
+        out.push_str("\"bucketCounts\":[")
+        for i in 0..b.bucket_counts.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_byte(34u8)
+            out.push_u64(b.bucket_counts[i])
+            out.push_byte(34u8)
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn json_push_exponential_histogram_dp_tail(
+    mut out: std.bytes.Bytes,
+    dp: ExponentialHistogramDataPoint,
+) {
+    if dp.flags != 0u32 {
+        out.push_str(",\"flags\":")
+        out.push_u64(dp.flags.to_u64())
+    }
+    if dp.exemplars.len() > 0u64 {
+        out.push_str(",\"exemplars\":")
+        json_push_exemplars(mut out, dp.exemplars.view_of())
+    }
+    if dp.min is .Some(lo) {
+        out.push_str(",\"min\":")
+        json_push_f64(mut out, lo)
+    }
+    if dp.max is .Some(hi) {
+        out.push_str(",\"max\":")
+        json_push_f64(mut out, hi)
+    }
+    if std.f64.to_bits(dp.zero_threshold) != 0u64 {
+        out.push_str(",\"zeroThreshold\":")
+        json_push_f64(mut out, dp.zero_threshold)
+    }
+}
+
+priv fn json_push_exponential_histogram_data_point(
+    mut out: std.bytes.Bytes,
+    dp: ExponentialHistogramDataPoint,
+) {
+    out.push_byte(123u8)
+    let wrote: bool = json_push_dp_header(mut out, dp.attributes.view_of(), dp.start_time_unix_nano, dp.time_unix_nano)
+    if wrote { out.push_byte(44u8) }
+    out.push_str("\"count\":\"")
+    out.push_u64(dp.count)
+    out.push_byte(34u8)
+    if dp.sum is .Some(s) {
+        out.push_str(",\"sum\":")
+        json_push_f64(mut out, s)
+    }
+    if dp.scale != 0i32 {
+        out.push_str(",\"scale\":")
+        out.push_i64(dp.scale.to_i64())
+    }
+    if dp.zero_count != 0u64 {
+        out.push_str(",\"zeroCount\":\"")
+        out.push_u64(dp.zero_count)
+        out.push_byte(34u8)
+    }
+    if dp.positive is .Some(pos) {
+        out.push_str(",\"positive\":")
+        json_push_exp_buckets(mut out, pos)
+    }
+    if dp.negative is .Some(neg) {
+        out.push_str(",\"negative\":")
+        json_push_exp_buckets(mut out, neg)
+    }
+    json_push_exponential_histogram_dp_tail(mut out, dp)
+    out.push_byte(125u8)
+}
+
+priv fn json_push_summary_data_point(mut out: std.bytes.Bytes, dp: SummaryDataPoint) {
+    out.push_byte(123u8)
+    let wrote: bool = json_push_dp_header(mut out, dp.attributes.view_of(), dp.start_time_unix_nano, dp.time_unix_nano)
+    if wrote { out.push_byte(44u8) }
+    out.push_str("\"count\":\"")
+    out.push_u64(dp.count)
+    out.push_str("\",\"sum\":")
+    json_push_f64(mut out, dp.sum)
+    if dp.quantile_values.len() > 0u64 {
+        out.push_str(",\"quantileValues\":[")
+        for i in 0..dp.quantile_values.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str("{\"quantile\":")
+            json_push_f64(mut out, dp.quantile_values[i].quantile)
+            out.push_str(",\"value\":")
+            json_push_f64(mut out, dp.quantile_values[i].value)
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+    }
+    if dp.flags != 0u32 {
+        out.push_str(",\"flags\":")
+        out.push_u64(dp.flags.to_u64())
+    }
+    out.push_byte(125u8)
+}
+
+priv fn json_push_temporality_if_set(mut out: std.bytes.Bytes, t: AggregationTemporality) {
+    if !(t is .Unspecified) {
+        out.push_str(",\"aggregationTemporality\":")
+        out.push_i64(t.to_i32().to_i64())
+    }
+}
+
+priv fn json_push_sum_data(mut out: std.bytes.Bytes, s: Sum) {
+    out.push_str(",\"sum\":{\"dataPoints\":[")
+    for i in 0..s.data_points.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        json_push_number_data_point(mut out, s.data_points[i])
+    }
+    out.push_byte(93u8)
+    json_push_temporality_if_set(mut out, s.aggregation_temporality)
+    if s.is_monotonic {
+        out.push_str(",\"isMonotonic\":true")
+    }
+    out.push_byte(125u8)
+}
+
+priv fn json_push_histogram_data(mut out: std.bytes.Bytes, h: Histogram) {
+    out.push_str(",\"histogram\":{\"dataPoints\":[")
+    for i in 0..h.data_points.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        json_push_histogram_data_point(mut out, h.data_points[i])
+    }
+    out.push_byte(93u8)
+    json_push_temporality_if_set(mut out, h.aggregation_temporality)
+    out.push_byte(125u8)
+}
+
+priv fn json_push_exp_histogram_data(mut out: std.bytes.Bytes, eh: ExponentialHistogram) {
+    out.push_str(",\"exponentialHistogram\":{\"dataPoints\":[")
+    for i in 0..eh.data_points.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        json_push_exponential_histogram_data_point(mut out, eh.data_points[i])
+    }
+    out.push_byte(93u8)
+    json_push_temporality_if_set(mut out, eh.aggregation_temporality)
+    out.push_byte(125u8)
+}
+
+priv fn json_push_metric_data(mut out: std.bytes.Bytes, data: MetricData) {
+    match data {
+        .Empty => (),
+        .Gauge(g) => {
+            out.push_str(",\"gauge\":{\"dataPoints\":[")
+            for i in 0..g.data_points.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                json_push_number_data_point(mut out, g.data_points[i])
+            }
+            out.push_str("]}")
+        },
+        .Sum(s) => json_push_sum_data(mut out, s),
+        .Histogram(h) => json_push_histogram_data(mut out, h),
+        .ExponentialHistogram(eh) => json_push_exp_histogram_data(mut out, eh),
+        .Summary(sm) => {
+            out.push_str(",\"summary\":{\"dataPoints\":[")
+            for i in 0..sm.data_points.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                json_push_summary_data_point(mut out, sm.data_points[i])
+            }
+            out.push_str("]}")
+        },
+    }
+}
+
 priv fn json_push_metric(mut out: std.bytes.Bytes, m: Metric) {
     out.push_str("{\"name\":")
     std.json.push_str(mut out, m.name)
@@ -170,46 +348,7 @@ priv fn json_push_metric(mut out: std.bytes.Bytes, m: Metric) {
         out.push_str(",\"unit\":")
         std.json.push_str(mut out, m.unit)
     }
-    match m.data {
-        .Empty => (),
-        .Gauge(g) => {
-            out.push_str(",\"gauge\":{\"dataPoints\":[")
-            for i in 0..g.data_points.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                json_push_number_data_point(mut out, g.data_points[i])
-            }
-            out.push_str("]}")
-        },
-        .Sum(s) => {
-            out.push_str(",\"sum\":{\"dataPoints\":[")
-            for i in 0..s.data_points.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                json_push_number_data_point(mut out, s.data_points[i])
-            }
-            out.push_byte(93u8)
-            if !(s.aggregation_temporality is .Unspecified) {
-                out.push_str(",\"aggregationTemporality\":")
-                out.push_i64(s.aggregation_temporality.to_i32().to_i64())
-            }
-            if s.is_monotonic {
-                out.push_str(",\"isMonotonic\":true")
-            }
-            out.push_byte(125u8)
-        },
-        .Histogram(h) => {
-            out.push_str(",\"histogram\":{\"dataPoints\":[")
-            for i in 0..h.data_points.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                json_push_histogram_data_point(mut out, h.data_points[i])
-            }
-            out.push_byte(93u8)
-            if !(h.aggregation_temporality is .Unspecified) {
-                out.push_str(",\"aggregationTemporality\":")
-                out.push_i64(h.aggregation_temporality.to_i32().to_i64())
-            }
-            out.push_byte(125u8)
-        },
-    }
+    json_push_metric_data(mut out, m.data)
     if m.metadata.len() > 0u64 {
         out.push_str(",\"metadata\":")
         json_push_attributes(mut out, m.metadata.view_of())

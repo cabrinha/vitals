@@ -205,6 +205,70 @@ pub fn LogRecord.fatal(
     LogRecord.new(time_unix_nano, .Fatal, body, move attributes)
 }
 
+/// Attribute count and value-length limits applied to `LogRecord` items.
+/// `max_attribute_value_len == 0` disables string truncation.
+@derive(std.Eq, std.Show, Copy)
+pub struct LogRecordLimits {
+    pub max_attributes: u64 = 128u64,
+    pub max_attribute_value_len: u64 = 0u64,
+}
+
+/// Default OpenTelemetry log record limits (128 attributes, unlimited value length).
+@inline(always)
+pub fn LogRecordLimits.default() -> LogRecordLimits {
+    LogRecordLimits {}
+}
+
+priv fn truncate_log_str(s: str, max_len: u64) -> str {
+    if max_len == 0u64 || s.len() <= max_len {
+        return s.clone()
+    }
+    let cut: u64 = s.floor_char_boundary(max_len)
+    s[0u64..cut].clone()
+}
+
+priv fn truncate_log_attr_value(move val: otel.AttrValue, max_len: u64) -> otel.AttrValue {
+    if max_len == 0u64 {
+        return move val
+    }
+    match move val {
+        .Str(s) => .Str(truncate_log_str(s, max_len)),
+        .StrArray(arr) => {
+            let out: Vec<str> = Vec.with_capacity<str>(arr.len())
+            for i in 0..arr.len() {
+                out.push(truncate_log_str(arr[i], max_len))
+            }
+            .StrArray(move out)
+        },
+        other => move other,
+    }
+}
+
+/// Applies `limits` to `rec` in place, truncating attribute count (incrementing
+/// `dropped_attributes_count`) and string/string-array attribute lengths when
+/// `max_attribute_value_len > 0`.
+pub fn LogRecord.apply_limits(mut rec: LogRecord, limits: LogRecordLimits) {
+    let orig: Vec<otel.Attribute> = std.mem.take<Vec<otel.Attribute>>(mut rec.attributes)
+    let orig_len: u64 = orig.len()
+    let keep: u64 = std.num.min<u64>(orig_len, limits.max_attributes)
+    if orig_len > keep {
+        let extra: u64 = orig_len - keep
+        let extra_u32: u32 = if extra > std.u32.MAX.to_u64() { std.u32.MAX } else { extra.to_u32() }
+        rec.dropped_attributes_count = rec.dropped_attributes_count.saturating_add(extra_u32)
+    }
+    let out: Vec<otel.Attribute> = Vec.with_capacity<otel.Attribute>(keep)
+    let idx: u64 = 0u64
+    for attr in move orig {
+        if idx >= keep {
+            break
+        }
+        let clamped_val: otel.AttrValue = truncate_log_attr_value(move attr.value, limits.max_attribute_value_len)
+        out.push(otel.Attribute { key: move attr.key, value: move clamped_val })
+        idx += 1u64
+    }
+    rec.attributes = move out
+}
+
 /// Correlates `record` with an active `otel.SpanContext` (`trace_id`, `span_id`, and W3C `trace_flags`).
 /// Only copies `trace_flags` when `ctx.is_valid()` so an invalid context never sets `flags` without IDs.
 pub fn LogRecord.with_span_context(move record: LogRecord, ctx: otel.SpanContext) -> LogRecord {

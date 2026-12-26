@@ -370,3 +370,54 @@ test "LogBatcher defaults to 1000ms scheduled_delay_ms while MetricBatcher keeps
     assert lb.config.scheduled_delay_ms == 1000u64
     assert BatcherConfig.default_logs().scheduled_delay_ms == 1000u64
 }
+
+test "should_flush initializes last_flush_ms on first non-empty check" {
+    let cfg: BatcherConfig = BatcherConfig {
+        max_queue_size: 16u64,
+        max_export_batch_size: 10u64,
+        scheduled_delay_ms: 5_000u64,
+        export_timeout_ms: 5_000u64,
+        drop_policy: .DropNewest,
+    }
+    let t0: u64 = 1_700_000_000_000u64
+
+    let mb: MetricBatcher = MetricBatcher.new(cfg)
+    assert !mb.should_flush(t0)
+    let _ = mb.record(test_metric("m1", 1i64))
+    assert !mb.should_flush(t0)
+    assert !mb.should_flush(t0 + 4_999u64)
+    assert mb.should_flush(t0 + 5_000u64)
+
+    let lb: LogBatcher = LogBatcher.new(cfg)
+    assert !lb.should_flush(t0)
+    let _ = lb.record(test_log("l1"))
+    assert !lb.should_flush(t0)
+    assert !lb.should_flush(t0 + 4_999u64)
+    assert lb.should_flush(t0 + 5_000u64)
+}
+
+test "LogRecordLimits truncates attribute count and string lengths on LogBatcher.record" {
+    let limits: LogRecordLimits = LogRecordLimits {
+        max_attributes: 2u64,
+        max_attribute_value_len: 5u64,
+    }
+    let rec: LogRecord = LogRecord.info(
+        1_000u64,
+        "limited",
+        [
+            otel.Attribute.str("a", "abcdefgh"),
+            otel.Attribute.str_array("b", ["1234567", "xy"]),
+            otel.Attribute.str("c", "dropped"),
+        ],
+    )
+    let lb: LogBatcher = LogBatcher.new()
+    lb.limits = limits
+    assert lb.record(move rec)
+
+    let out: Vec<LogRecord> = lb.drain_all()
+    assert out.len() == 1u64
+    assert out[0].attributes.len() == 2u64
+    assert out[0].dropped_attributes_count == 1u32
+    assert out[0].attributes[0].value == .Str("abcde")
+    assert out[0].attributes[1].value == .StrArray(["12345", "xy"])
+}

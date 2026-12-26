@@ -374,3 +374,171 @@ test "LogRecord.with_span_context does not set flags when SpanContext is invalid
     assert rec.span_id == otel.SpanId.invalid()
     assert rec.flags == 0u32
 }
+
+test "jitter_backoff_ms returns deterministic bounded values in half..=backoff" {
+    assert jitter_backoff_ms(0u64, 0u32, 1000u64) == 0u64
+    let seen_diff: bool = false
+    let first: u64 = jitter_backoff_ms(1000u64, 0u32, 100u64)
+    assert first >= 500u64 && first <= 1000u64
+    assert first == jitter_backoff_ms(1000u64, 0u32, 100u64)
+    for a in 0u32..8u32 {
+        let v: u64 = jitter_backoff_ms(1000u64, a, 100u64 + a.to_u64() * 37u64)
+        assert v >= 500u64 && v <= 1000u64
+        if v != first {
+            seen_diff = true
+        }
+    }
+    assert seen_diff
+}
+
+test "parse_retry_after_ms parses delta-seconds and RFC 9110 IMF-fixdate" {
+    assert parse_retry_after_ms("5", 1_000u64) == .Some(5_000u64)
+    assert parse_retry_after_ms(" 0 ", 1_000u64) == .Some(0u64)
+    // Wed, 21 Oct 2015 07:28:00 GMT == 1_445_412_480_000 ms since Unix epoch.
+    let target_ms: u64 = 1_445_412_480_000u64
+    assert parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT", target_ms - 12_345u64) == .Some(12_345u64)
+    assert parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT", target_ms + 5_000u64) == .Some(0u64)
+    assert parse_retry_after_ms("not-a-date", target_ms) is .None
+    assert parse_retry_after_ms("Wed, 32 Oct 2015 07:28:00 GMT", target_ms) is .None
+    assert parse_retry_after_ms("Wed, 29 Feb 2015 07:28:00 GMT", target_ms) is .None
+    assert parse_retry_after_ms("Mon, 29 Feb 2016 00:00:00 GMT", 1_456_704_000_000u64) == .Some(0u64)
+}
+
+test "send_otlp_bytes stops retrying when retry wait exceeds total timeout budget" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/logs" }, 503u16, http.ClientHeaders.new(), []))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub),
+    } {
+        let exp: LogsExporter = LogsExporter.new(otel.OtlpHttpConfig {
+            endpoint: "http://collector.local:4318/v1/logs",
+            protocol: .Json,
+            timeout_ms: 500u64,
+            max_retries: 3u32,
+            initial_backoff_ms: 1_200u64,
+            max_backoff_ms: 2_000u64,
+        })
+        let logs: Vec<LogRecord> = [LogRecord.info(1_000u64, "budget test")]
+        let res: Result<ExportLogsResponse, otel.Error> = try {
+            exp.export_logs(otel.Resource.with_service_name("svc"), otel.Scope.new("t", "1.0"), logs.view_of())?
+        }
+        assert res is .Err(otel.Error.Http { status: 503u16, retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "LogsExporter decompresses gzip-encoded 200 OK OTLP responses" {
+    let raw_resp: Vec<u8> = std.bytes.of_str("{\"partialSuccess\":{\"rejectedLogRecords\":2,\"errorMessage\":\"gz\"}}")
+    let gz_resp: Vec<u8> = std.compress.gzip.compress(raw_resp.view_of())
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    let _ = try { headers.set("Content-Encoding", "gzip")? }
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/logs" }, 200u16, move headers, move gz_resp))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub),
+    } {
+        let exp: LogsExporter = LogsExporter.new(otel.OtlpHttpConfig {
+            endpoint: "http://collector.local:4318/v1/logs",
+            protocol: .Json,
+        })
+        let logs: Vec<LogRecord> = [LogRecord.info(1_000u64, "gzip resp")]
+        let resp: ExportLogsResponse = exp.export_logs(
+            otel.Resource.with_service_name("svc"),
+            otel.Scope.new("t", "1.0"),
+            logs.view_of(),
+        )?
+        assert resp.partial_success == .Some(LogsPartialSuccess {
+            rejected_log_records: 2i64,
+            error_message: "gz",
+        })
+    }
+}
+
+priv fn find_attr_str(res: otel.Resource, key: str) -> Option<str> {
+    for attr in res.attributes {
+        if attr.key == key {
+            match attr.value {
+                .Str(s) => return .Some(s.clone()),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+test "default_sdk_resource populates missing defaults without overwriting existing attrs" {
+    let empty: otel.Resource = default_sdk_resource(otel.Resource.empty())
+    assert find_attr_str(empty, "service.name") == .Some("unknown_service")
+    assert find_attr_str(empty, "telemetry.sdk.name") == .Some("vitals")
+    assert find_attr_str(empty, "telemetry.sdk.language") == .Some("blood")
+    assert find_attr_str(empty, "telemetry.sdk.version") == .Some("0.2.5")
+
+    let custom: otel.Resource = default_sdk_resource(otel.Resource.new([
+        otel.Attribute.str("service.name", "orders"),
+        otel.Attribute.str("telemetry.sdk.name", "custom-sdk"),
+    ]))
+    assert find_attr_str(custom, "service.name") == .Some("orders")
+    assert find_attr_str(custom, "telemetry.sdk.name") == .Some("custom-sdk")
+    assert find_attr_str(custom, "telemetry.sdk.language") == .Some("blood")
+    assert find_attr_str(custom, "telemetry.sdk.version") == .Some("0.2.5")
+}
+
+test "standard OTEL env var helpers parse defaults and overrides" {
+    provide {
+        TestEnv(test_env_map([]))
+    } {
+        assert !is_sdk_disabled()
+        assert exporter_selection_from_env("traces") == "otlp"
+        assert exporter_selection_from_env("metrics") == "otlp"
+        assert exporter_selection_from_env("logs") == "otlp"
+        assert propagators_from_env() == ["tracecontext", "baggage"]
+        assert metrics_temporality_from_env() == .Cumulative
+        assert default_histogram_aggregation_from_env() == "explicit_bucket_histogram"
+        let blrp_def: BatcherConfig = blrp_config_from_env()
+        assert blrp_def.scheduled_delay_ms == 1000u64
+        let bsp_def: otel.BatchConfig = bsp_config_from_env()
+        assert bsp_def.max_queue_size == otel.DEFAULT_MAX_QUEUE_SIZE
+    }
+
+    provide {
+        TestEnv(test_env_map([
+            ("OTEL_SDK_DISABLED", "TRUE"),
+            ("OTEL_TRACES_EXPORTER", "none"),
+            ("OTEL_METRICS_EXPORTER", "console"),
+            ("OTEL_LOGS_EXPORTER", "otlp"),
+            ("OTEL_PROPAGATORS", " tracecontext , b3 , , baggage "),
+            ("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "Delta"),
+            ("OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION", "base2_exponential_bucket_histogram"),
+            ("OTEL_BLRP_MAX_QUEUE_SIZE", "512"),
+            ("OTEL_BLRP_SCHEDULE_DELAY", "250"),
+            ("OTEL_BLRP_EXPORT_TIMEOUT", "4000"),
+            ("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", "64"),
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "1024"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "750"),
+            ("OTEL_BSP_EXPORT_TIMEOUT", "8000"),
+            ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "128"),
+        ]))
+    } {
+        assert is_sdk_disabled()
+        assert exporter_selection_from_env("traces") == "none"
+        assert exporter_selection_from_env("metrics") == "console"
+        assert exporter_selection_from_env("logs") == "otlp"
+        assert propagators_from_env() == ["tracecontext", "b3", "baggage"]
+        assert metrics_temporality_from_env() == .Delta
+        assert default_histogram_aggregation_from_env() == "base2_exponential_bucket_histogram"
+        let blrp: BatcherConfig = blrp_config_from_env()
+        assert blrp.max_queue_size == 512u64
+        assert blrp.scheduled_delay_ms == 250u64
+        assert blrp.export_timeout_ms == 4000u64
+        assert blrp.max_export_batch_size == 64u64
+        let bsp: otel.BatchConfig = bsp_config_from_env()
+        assert bsp.max_queue_size == 1024u64
+        assert bsp.scheduled_delay_ms == 750u64
+        assert bsp.export_timeout_ms == 8000u64
+        assert bsp.max_export_batch_size == 128u64
+    }
+}

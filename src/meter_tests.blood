@@ -168,3 +168,167 @@ test "meter histogram drops negative and NaN observations" {
         _ => assert false,
     }
 }
+
+test "attribute_set_key deduplicates repeated keys with last-value-wins" {
+    let dup: Vec<otel.Attribute> = [
+        otel.Attribute.int("a", 1i64),
+        otel.Attribute.str("b", "x"),
+        otel.Attribute.int("a", 2i64),
+    ]
+    let canon: Vec<otel.Attribute> = [
+        otel.Attribute.int("a", 2i64),
+        otel.Attribute.str("b", "x"),
+    ]
+    assert attribute_set_key(dup.view_of()) == attribute_set_key(canon.view_of())
+
+    let m: Meter = Meter.new()
+    let c: Counter = m.counter("dedup.counter")
+    c.add(mut m, 3i64, dup)
+    c.add(mut m, 4i64, canon)
+
+    let out: Vec<Metric> = m.collect(100u64)
+    assert out.len() == 1u64
+    match out[0].data {
+        .Sum(s) => {
+            assert s.data_points.len() == 1u64
+            assert s.data_points[0].value == .Some(.Int(7i64))
+            assert s.data_points[0].attributes.len() == 2u64
+        },
+        _ => assert false,
+    }
+}
+
+test "validate_explicit_bounds filters NaN, sorts ascending, and deduplicates" {
+    let cleaned: Vec<f64> = validate_explicit_bounds([10.0, 0.0 / 0.0, 1.0, 5.0, 1.0, 10.0])
+    assert cleaned == [1.0, 5.0, 10.0]
+
+    let m: Meter = Meter.new()
+    let h: HistogramInstrument = m.histogram("unsorted.hist", [50.0, 0.0 / 0.0, 10.0, 10.0])
+    h.record(mut m, 5.0)
+    h.record(mut m, 20.0)
+    let out: Vec<Metric> = m.collect(100u64)
+    match out[0].data {
+        .Histogram(hist) => {
+            assert hist.data_points[0].explicit_bounds == [10.0, 50.0]
+            assert hist.data_points[0].bucket_counts == [1u64, 1u64, 0u64]
+        },
+        _ => assert false,
+    }
+}
+
+test "meter cardinality limit caps new series and tracks dropped_series" {
+    let m: Meter = Meter.new().with_max_series(2u64)
+    let c: Counter = m.counter("bounded.reqs")
+
+    c.add(mut m, 1i64, [otel.Attribute.str("k", "a")])
+    c.add(mut m, 2i64, [otel.Attribute.str("k", "b")])
+    // New series beyond cap is dropped and counted.
+    c.add(mut m, 5i64, [otel.Attribute.str("k", "c")])
+    // Updating an existing series still succeeds.
+    c.add(mut m, 10i64, [otel.Attribute.str("k", "a")])
+
+    assert m.dropped_series == 1u64
+    let out: Vec<Metric> = m.collect(100u64)
+    match out[0].data {
+        .Sum(s) => {
+            assert s.data_points.len() == 2u64
+            assert s.data_points[0].value == .Some(.Int(11i64))
+            assert s.data_points[1].value == .Some(.Int(2i64))
+        },
+        _ => assert false,
+    }
+}
+
+test "meter emits latest recorded exemplar on collect" {
+    let tid: otel.TraceId = otel.TraceId.from_halves(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+    let sid: otel.SpanId = otel.SpanId.from_u64(0x1122_3344_5566_7788u64)
+
+    let m: Meter = Meter.new(10u64)
+    let c: Counter = m.counter("ex.counter")
+    let h: HistogramInstrument = m.histogram("ex.hist", [1.0, 5.0])
+
+    c.add_with_exemplar(mut m, 2i64, tid, sid, 50u64)
+    c.add(mut m, 3i64)
+    h.record_with_exemplar(mut m, 2.5, tid, sid, 60u64)
+
+    let out: Vec<Metric> = m.collect(100u64)
+    assert out.len() == 2u64
+    match out[0].data {
+        .Sum(s) => {
+            assert s.data_points[0].value == .Some(.Int(5i64))
+            assert s.data_points[0].exemplars.len() == 1u64
+            assert s.data_points[0].exemplars[0].trace_id == tid
+            assert s.data_points[0].exemplars[0].span_id == sid
+            assert s.data_points[0].exemplars[0].value == .Some(.Int(2i64))
+        },
+        _ => assert false,
+    }
+    match out[1].data {
+        .Histogram(hist) => {
+            assert hist.data_points[0].exemplars.len() == 1u64
+            assert hist.data_points[0].exemplars[0].time_unix_nano == 60u64
+            assert hist.data_points[0].exemplars[0].value == .Some(.Float(2.5))
+        },
+        _ => assert false,
+    }
+}
+
+test "meter FloatCounter, FloatUpDownCounter, IntGauge, and IntHistogram instruments" {
+    let m: Meter = Meter.new(10u64)
+    let fc: FloatCounter = m.float_counter("bytes.sent", "Bytes sent", "By")
+    let fud: FloatUpDownCounter = m.float_up_down_counter("balance", "Delta balance", "1")
+    let ig: IntGauge = m.int_gauge("queue.depth", "Queue depth", "1")
+    let ih: IntHistogram = m.int_histogram("payload.size", [10.0, 100.0], "Payload size", "By")
+
+    fc.add(mut m, 1.5)
+    fc.add(mut m, -2.0)
+    fc.add(mut m, 2.25)
+
+    fud.add(mut m, 5.0)
+    fud.add(mut m, -1.5)
+    fud.add(mut m, 0.0 / 0.0)
+
+    ig.set(mut m, 4i64)
+    ig.set(mut m, 9i64)
+
+    ih.record(mut m, -5i64)
+    ih.record(mut m, 8i64)
+    ih.record(mut m, 50i64)
+
+    let out: Vec<Metric> = m.collect(100u64)
+    assert out.len() == 4u64
+    match out[0].data {
+        .Sum(s) => {
+            assert s.is_monotonic
+            assert s.data_points[0].value == .Some(.Float(3.75))
+        },
+        _ => assert false,
+    }
+    match out[1].data {
+        .Sum(s) => {
+            assert !s.is_monotonic
+            assert s.data_points[0].value == .Some(.Float(3.5))
+        },
+        _ => assert false,
+    }
+    match out[2].data {
+        .Gauge(g) => {
+            assert g.data_points[0].value == .Some(.Int(9i64))
+        },
+        _ => assert false,
+    }
+    match out[3].data {
+        .Histogram(hist) => {
+            assert hist.data_points[0].count == 2u64
+            assert hist.data_points[0].sum == .Some(58.0)
+            assert hist.data_points[0].bucket_counts == [1u64, 1u64, 0u64]
+        },
+        _ => assert false,
+    }
+
+    let delta_empty: Vec<Metric> = m.collect_delta(200u64)
+    assert delta_empty.len() == 4u64
+    let after_reset: Vec<Metric> = m.collect(250u64)
+    assert after_reset.len() == 1u64
+    assert after_reset[0].name == "queue.depth"
+}

@@ -1,13 +1,41 @@
 /// In-process OpenTelemetry Meter / Instrument SDK producing `Metric` snapshots ready for
 /// `Telemetry.export_metrics(...)`.
 ///
-/// Instruments (`Counter`, `UpDownCounter`, `GaugeInstrument`, `HistogramInstrument`) are
+/// Instruments (`Counter`, `UpDownCounter`, `FloatCounter`, `FloatUpDownCounter`,
+/// `GaugeInstrument`, `IntGauge`, `HistogramInstrument`, `IntHistogram`) are
 /// lightweight `Copy` handles bound to a `Meter`, so recording never needs locks or refcounts.
 namespace vitals
 
 /// Default explicit histogram bucket boundaries (seconds-scale latency buckets).
 pub fn default_histogram_bounds() -> Vec<f64> {
     [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+}
+
+/// Validates explicit histogram bucket boundaries by filtering out `NaN` values,
+/// sorting ascending, and deduplicating identical bounds.
+pub fn validate_explicit_bounds(bounds: [f64]) -> Vec<f64> {
+    let filtered: Vec<f64> = []
+    for b in bounds {
+        if !b.is_nan() {
+            filtered.push(b)
+        }
+    }
+    filtered.sort_by { a, b =>
+        if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<f64> = []
+    for b in filtered {
+        if out.len() == 0u64 || out[out.len() - 1u64] != b {
+            out.push(b)
+        }
+    }
+    out
 }
 
 priv fn push_attr_value_key(v: otel.AttrValue, mut out: std.bytes.Bytes) {
@@ -71,13 +99,46 @@ priv fn push_attr_value_key(v: otel.AttrValue, mut out: std.bytes.Bytes) {
     }
 }
 
+priv fn clone_attrs(attrs: [otel.Attribute]) -> Vec<otel.Attribute> {
+    let out: Vec<otel.Attribute> = []
+    for attr in attrs {
+        out.push(attr.clone())
+    }
+    out
+}
+
+/// Deduplicates repeated attribute keys using last-value-wins semantics.
+priv fn dedup_attrs(attrs: [otel.Attribute]) -> Vec<otel.Attribute> {
+    if attrs.len() <= 1u64 {
+        return clone_attrs(attrs)
+    }
+    let out: Vec<otel.Attribute> = []
+    for attr in attrs {
+        let replaced: bool = false
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].key == attr.key {
+                out[i] = attr.clone()
+                replaced = true
+                break
+            }
+            i += 1u64
+        }
+        if !replaced {
+            out.push(attr.clone())
+        }
+    }
+    out
+}
+
 priv fn attribute_set_key(attrs: [otel.Attribute]) -> str {
     if attrs.len() == 0u64 {
         return ""
     }
+    let deduped: Vec<otel.Attribute> = dedup_attrs(attrs)
     let parts: Vec<str> = []
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
-    for attr in attrs {
+    for attr in deduped {
         buf.clear()
         buf.push_u64(attr.key.len())
         buf.push_byte(58u8)
@@ -91,24 +152,59 @@ priv fn attribute_set_key(attrs: [otel.Attribute]) -> str {
     std.text.join(parts, "|")
 }
 
-priv fn clone_attrs(attrs: [otel.Attribute]) -> Vec<otel.Attribute> {
-    let out: Vec<otel.Attribute> = []
-    for attr in attrs {
-        out.push(attr.clone())
+priv fn can_add_series(current_len: u64, max_series: u64) -> bool {
+    max_series == 0u64 || current_len < max_series
+}
+
+priv fn make_int_exemplar(
+    trace_id: otel.TraceId,
+    span_id: otel.SpanId,
+    time_unix_nano: u64,
+    value: i64,
+) -> Option<Exemplar> {
+    .Some(Exemplar {
+        filtered_attributes: [],
+        time_unix_nano,
+        value: .Some(.Int(value)),
+        span_id,
+        trace_id,
+    })
+}
+
+priv fn make_float_exemplar(
+    trace_id: otel.TraceId,
+    span_id: otel.SpanId,
+    time_unix_nano: u64,
+    value: f64,
+) -> Option<Exemplar> {
+    .Some(Exemplar {
+        filtered_attributes: [],
+        time_unix_nano,
+        value: .Some(.Float(value)),
+        span_id,
+        trace_id,
+    })
+}
+
+priv fn exemplars_from_opt(ex: Option<Exemplar>) -> Vec<Exemplar> {
+    match ex {
+        .Some(e) => [e.clone()],
+        .None => [],
     }
-    out
 }
 
 priv struct IntSeries {
     priv key: str,
     priv attributes: Vec<otel.Attribute>,
     priv value: i64,
+    priv exemplar: Option<Exemplar> = .None,
 }
 
 priv struct FloatSeries {
     priv key: str,
     priv attributes: Vec<otel.Attribute>,
     priv value: f64,
+    priv exemplar: Option<Exemplar> = .None,
 }
 
 priv struct HistogramSeries {
@@ -119,23 +215,17 @@ priv struct HistogramSeries {
     priv min: Option<f64>,
     priv max: Option<f64>,
     priv bucket_counts: Vec<u64>,
+    priv exemplar: Option<Exemplar> = .None,
 }
 
-priv struct CounterState {
+priv struct IntInstrumentState {
     priv name: str,
     priv description: str,
     priv unit: str,
     priv series: Vec<IntSeries>,
 }
 
-priv struct UpDownCounterState {
-    priv name: str,
-    priv description: str,
-    priv unit: str,
-    priv series: Vec<IntSeries>,
-}
-
-priv struct GaugeState {
+priv struct FloatInstrumentState {
     priv name: str,
     priv description: str,
     priv unit: str,
@@ -150,38 +240,120 @@ priv struct HistogramState {
     priv series: Vec<HistogramSeries>,
 }
 
-priv fn add_int_series(mut list: Vec<IntSeries>, delta: i64, attributes: [otel.Attribute]) {
+priv fn add_int_series(
+    mut list: Vec<IntSeries>,
+    delta: i64,
+    attributes: [otel.Attribute],
+    max_series: u64,
+    move exemplar: Option<Exemplar>,
+) -> bool {
     let key: str = attribute_set_key(attributes)
     let i: u64 = 0u64
     while i < list.len() {
         if list[i].key == key {
             list[i].value = list[i].value.saturating_add(delta)
-            return
+            if exemplar is .Some(_) {
+                list[i].exemplar = move exemplar
+            }
+            return true
         }
         i += 1u64
     }
+    if !can_add_series(list.len(), max_series) {
+        return false
+    }
     list.push(IntSeries {
         key: move key,
-        attributes: clone_attrs(attributes),
+        attributes: dedup_attrs(attributes),
         value: delta,
+        exemplar: move exemplar,
     })
+    true
 }
 
-priv fn set_float_series(mut list: Vec<FloatSeries>, value: f64, attributes: [otel.Attribute]) {
+priv fn set_int_series(
+    mut list: Vec<IntSeries>,
+    value: i64,
+    attributes: [otel.Attribute],
+    max_series: u64,
+) -> bool {
     let key: str = attribute_set_key(attributes)
     let i: u64 = 0u64
     while i < list.len() {
         if list[i].key == key {
             list[i].value = value
-            return
+            return true
         }
         i += 1u64
     }
+    if !can_add_series(list.len(), max_series) {
+        return false
+    }
+    list.push(IntSeries {
+        key: move key,
+        attributes: dedup_attrs(attributes),
+        value,
+        exemplar: .None,
+    })
+    true
+}
+
+priv fn add_float_series(
+    mut list: Vec<FloatSeries>,
+    delta: f64,
+    attributes: [otel.Attribute],
+    max_series: u64,
+    move exemplar: Option<Exemplar>,
+) -> bool {
+    let key: str = attribute_set_key(attributes)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            list[i].value = list[i].value + delta
+            if exemplar is .Some(_) {
+                list[i].exemplar = move exemplar
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if !can_add_series(list.len(), max_series) {
+        return false
+    }
     list.push(FloatSeries {
         key: move key,
-        attributes: clone_attrs(attributes),
-        value,
+        attributes: dedup_attrs(attributes),
+        value: delta,
+        exemplar: move exemplar,
     })
+    true
+}
+
+priv fn set_float_series(
+    mut list: Vec<FloatSeries>,
+    value: f64,
+    attributes: [otel.Attribute],
+    max_series: u64,
+) -> bool {
+    let key: str = attribute_set_key(attributes)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            list[i].value = value
+            return true
+        }
+        i += 1u64
+    }
+    if !can_add_series(list.len(), max_series) {
+        return false
+    }
+    list.push(FloatSeries {
+        key: move key,
+        attributes: dedup_attrs(attributes),
+        value,
+        exemplar: .None,
+    })
+    true
 }
 
 priv fn bucket_index(bounds: [f64], value: f64) -> u64 {
@@ -195,7 +367,12 @@ priv fn bucket_index(bounds: [f64], value: f64) -> u64 {
     bounds.len()
 }
 
-priv fn update_histogram_series(mut s: HistogramSeries, value: f64, idx: u64) {
+priv fn update_histogram_series(
+    mut s: HistogramSeries,
+    value: f64,
+    idx: u64,
+    move exemplar: Option<Exemplar>,
+) {
     s.count = s.count.saturating_add(1u64)
     s.sum = s.sum + value
     s.min = match s.min {
@@ -208,6 +385,9 @@ priv fn update_histogram_series(mut s: HistogramSeries, value: f64, idx: u64) {
     }
     if idx < s.bucket_counts.len() {
         s.bucket_counts[idx] = s.bucket_counts[idx].saturating_add(1u64)
+    }
+    if exemplar is .Some(_) {
+        s.exemplar = move exemplar
     }
 }
 
@@ -226,26 +406,33 @@ priv fn record_histogram_series(
     bounds: [f64],
     value: f64,
     attributes: [otel.Attribute],
-) {
+    max_series: u64,
+    move exemplar: Option<Exemplar>,
+) -> bool {
     let key: str = attribute_set_key(attributes)
     let idx: u64 = bucket_index(bounds, value)
     let i: u64 = 0u64
     while i < list.len() {
         if list[i].key == key {
-            update_histogram_series(mut list[i], value, idx)
-            return
+            update_histogram_series(mut list[i], value, idx, move exemplar)
+            return true
         }
         i += 1u64
     }
+    if !can_add_series(list.len(), max_series) {
+        return false
+    }
     list.push(HistogramSeries {
         key: move key,
-        attributes: clone_attrs(attributes),
+        attributes: dedup_attrs(attributes),
         count: 1u64,
         sum: value,
         min: .Some(value),
         max: .Some(value),
         bucket_counts: new_histogram_counts(bounds.len(), idx),
+        exemplar: move exemplar,
     })
+    true
 }
 
 /// Handle for a monotonic integer counter registered on a `Meter`.
@@ -260,9 +447,27 @@ pub struct UpDownCounter {
     priv index: u64,
 }
 
+/// Handle for a monotonic floating-point counter registered on a `Meter`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct FloatCounter {
+    priv index: u64,
+}
+
+/// Handle for a non-monotonic floating-point up-down counter registered on a `Meter`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct FloatUpDownCounter {
+    priv index: u64,
+}
+
 /// Handle for a floating-point gauge instrument registered on a `Meter`.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
 pub struct GaugeInstrument {
+    priv index: u64,
+}
+
+/// Handle for an integer gauge instrument registered on a `Meter`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct IntGauge {
     priv index: u64,
 }
 
@@ -272,24 +477,49 @@ pub struct HistogramInstrument {
     priv index: u64,
 }
 
+/// Handle for an explicit-bucket integer histogram instrument registered on a `Meter`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct IntHistogram {
+    priv index: u64,
+}
+
 /// In-process OpenTelemetry Meter holding counters, up-down counters, gauges, and histograms.
 pub struct Meter {
     priv start_time_unix_nano: u64,
-    priv counters: Vec<CounterState>,
-    priv up_down_counters: Vec<UpDownCounterState>,
-    priv gauges: Vec<GaugeState>,
+    pub max_series_per_instrument: u64 = 2000u64,
+    pub dropped_series: u64 = 0u64,
+    priv counters: Vec<IntInstrumentState>,
+    priv up_down_counters: Vec<IntInstrumentState>,
+    priv float_counters: Vec<FloatInstrumentState>,
+    priv float_up_down_counters: Vec<FloatInstrumentState>,
+    priv gauges: Vec<FloatInstrumentState>,
+    priv int_gauges: Vec<IntInstrumentState>,
     priv histograms: Vec<HistogramState>,
+    priv int_histograms: Vec<HistogramState>,
 }
 
 /// Creates a new `Meter` with optional `start_time_unix_nano` applied to collected data points.
 pub fn Meter.new(start_time_unix_nano: u64 = 0u64) -> Meter {
     Meter {
         start_time_unix_nano,
+        max_series_per_instrument: 2000u64,
+        dropped_series: 0u64,
         counters: [],
         up_down_counters: [],
+        float_counters: [],
+        float_up_down_counters: [],
         gauges: [],
+        int_gauges: [],
         histograms: [],
+        int_histograms: [],
     }
+}
+
+/// Configures the maximum number of distinct attribute series allowed per instrument.
+/// Passing `0` disables the limit.
+pub fn Meter.with_max_series(move m: Meter, max_series: u64) -> Meter {
+    m.max_series_per_instrument = max_series
+    m
 }
 
 /// Registers a monotonic integer `Counter` on `m`.
@@ -300,7 +530,7 @@ pub fn Meter.counter(
     unit: str = "",
 ) -> Counter {
     let index: u64 = m.counters.len()
-    m.counters.push(CounterState {
+    m.counters.push(IntInstrumentState {
         name: name.clone(),
         description: description.clone(),
         unit: unit.clone(),
@@ -317,13 +547,47 @@ pub fn Meter.up_down_counter(
     unit: str = "",
 ) -> UpDownCounter {
     let index: u64 = m.up_down_counters.len()
-    m.up_down_counters.push(UpDownCounterState {
+    m.up_down_counters.push(IntInstrumentState {
         name: name.clone(),
         description: description.clone(),
         unit: unit.clone(),
         series: [],
     })
     UpDownCounter { index }
+}
+
+/// Registers a monotonic floating-point `FloatCounter` on `m`.
+pub fn Meter.float_counter(
+    mut m: Meter,
+    name: str,
+    description: str = "",
+    unit: str = "",
+) -> FloatCounter {
+    let index: u64 = m.float_counters.len()
+    m.float_counters.push(FloatInstrumentState {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        series: [],
+    })
+    FloatCounter { index }
+}
+
+/// Registers a non-monotonic floating-point `FloatUpDownCounter` on `m`.
+pub fn Meter.float_up_down_counter(
+    mut m: Meter,
+    name: str,
+    description: str = "",
+    unit: str = "",
+) -> FloatUpDownCounter {
+    let index: u64 = m.float_up_down_counters.len()
+    m.float_up_down_counters.push(FloatInstrumentState {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        series: [],
+    })
+    FloatUpDownCounter { index }
 }
 
 /// Registers a floating-point `GaugeInstrument` on `m`.
@@ -334,7 +598,7 @@ pub fn Meter.gauge(
     unit: str = "",
 ) -> GaugeInstrument {
     let index: u64 = m.gauges.len()
-    m.gauges.push(GaugeState {
+    m.gauges.push(FloatInstrumentState {
         name: name.clone(),
         description: description.clone(),
         unit: unit.clone(),
@@ -343,8 +607,26 @@ pub fn Meter.gauge(
     GaugeInstrument { index }
 }
 
+/// Registers an integer `IntGauge` on `m`.
+pub fn Meter.int_gauge(
+    mut m: Meter,
+    name: str,
+    description: str = "",
+    unit: str = "",
+) -> IntGauge {
+    let index: u64 = m.int_gauges.len()
+    m.int_gauges.push(IntInstrumentState {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        series: [],
+    })
+    IntGauge { index }
+}
+
 /// Registers an explicit-bucket `HistogramInstrument` on `m`.
-/// `explicit_bounds` should be sorted ascending; defaults to `default_histogram_bounds()`.
+/// `explicit_bounds` is filtered for `NaN`, sorted ascending, and deduplicated;
+/// defaults to `default_histogram_bounds()`.
 pub fn Meter.histogram(
     mut m: Meter,
     name: str,
@@ -357,10 +639,31 @@ pub fn Meter.histogram(
         name: name.clone(),
         description: description.clone(),
         unit: unit.clone(),
-        explicit_bounds: move explicit_bounds,
+        explicit_bounds: validate_explicit_bounds(explicit_bounds.view_of()),
         series: [],
     })
     HistogramInstrument { index }
+}
+
+/// Registers an explicit-bucket `IntHistogram` on `m`.
+/// `explicit_bounds` is filtered for `NaN`, sorted ascending, and deduplicated;
+/// defaults to `default_histogram_bounds()`.
+pub fn Meter.int_histogram(
+    mut m: Meter,
+    name: str,
+    move explicit_bounds: Vec<f64> = default_histogram_bounds(),
+    description: str = "",
+    unit: str = "",
+) -> IntHistogram {
+    let index: u64 = m.int_histograms.len()
+    m.int_histograms.push(HistogramState {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        explicit_bounds: validate_explicit_bounds(explicit_bounds.view_of()),
+        series: [],
+    })
+    IntHistogram { index }
 }
 
 /// Adds a non-negative `value` to `c` on `meter` (negative values are ignored per monotonic counter semantics).
@@ -373,7 +676,40 @@ pub fn Counter.add(
     if value < 0i64 || c.index >= meter.counters.len() {
         return
     }
-    add_int_series(mut meter.counters[c.index].series, value, attributes.view_of())
+    if !add_int_series(
+        mut meter.counters[c.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        .None,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+/// Adds a non-negative `value` to `c` on `meter` and attaches an `Exemplar`.
+pub fn Counter.add_with_exemplar(
+    c: Counter,
+    mut meter: Meter,
+    value: i64,
+    trace_id: otel.TraceId,
+    span_id: otel.SpanId,
+    time_unix_nano: u64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if value < 0i64 || c.index >= meter.counters.len() {
+        return
+    }
+    let ex: Option<Exemplar> = make_int_exemplar(trace_id, span_id, time_unix_nano, value)
+    if !add_int_series(
+        mut meter.counters[c.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        move ex,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
 }
 
 /// Increments `c` by `1` on `meter`.
@@ -395,7 +731,40 @@ pub fn UpDownCounter.add(
     if c.index >= meter.up_down_counters.len() {
         return
     }
-    add_int_series(mut meter.up_down_counters[c.index].series, value, attributes.view_of())
+    if !add_int_series(
+        mut meter.up_down_counters[c.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        .None,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+/// Adds any signed `value` to `c` on `meter` and attaches an `Exemplar`.
+pub fn UpDownCounter.add_with_exemplar(
+    c: UpDownCounter,
+    mut meter: Meter,
+    value: i64,
+    trace_id: otel.TraceId,
+    span_id: otel.SpanId,
+    time_unix_nano: u64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if c.index >= meter.up_down_counters.len() {
+        return
+    }
+    let ex: Option<Exemplar> = make_int_exemplar(trace_id, span_id, time_unix_nano, value)
+    if !add_int_series(
+        mut meter.up_down_counters[c.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        move ex,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
 }
 
 /// Increments `c` by `1` on `meter`.
@@ -416,6 +785,98 @@ pub fn UpDownCounter.dec(
     c.add(mut meter, -1i64, attributes)
 }
 
+/// Adds a non-negative `value` to `c` on `meter` (ignores `NaN` and negative values).
+pub fn FloatCounter.add(
+    c: FloatCounter,
+    mut meter: Meter,
+    value: f64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if c.index >= meter.float_counters.len() || value.is_nan() || value < 0.0 {
+        return
+    }
+    if !add_float_series(
+        mut meter.float_counters[c.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        .None,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+/// Adds a non-negative `value` to `c` on `meter` and attaches an `Exemplar`.
+pub fn FloatCounter.add_with_exemplar(
+    c: FloatCounter,
+    mut meter: Meter,
+    value: f64,
+    trace_id: otel.TraceId,
+    span_id: otel.SpanId,
+    time_unix_nano: u64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if c.index >= meter.float_counters.len() || value.is_nan() || value < 0.0 {
+        return
+    }
+    let ex: Option<Exemplar> = make_float_exemplar(trace_id, span_id, time_unix_nano, value)
+    if !add_float_series(
+        mut meter.float_counters[c.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        move ex,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+/// Adds any finite `value` (positive, zero, or negative; ignores `NaN`) to `c` on `meter`.
+pub fn FloatUpDownCounter.add(
+    c: FloatUpDownCounter,
+    mut meter: Meter,
+    value: f64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if c.index >= meter.float_up_down_counters.len() || value.is_nan() {
+        return
+    }
+    if !add_float_series(
+        mut meter.float_up_down_counters[c.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        .None,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+/// Adds any non-`NaN` `value` to `c` on `meter` and attaches an `Exemplar`.
+pub fn FloatUpDownCounter.add_with_exemplar(
+    c: FloatUpDownCounter,
+    mut meter: Meter,
+    value: f64,
+    trace_id: otel.TraceId,
+    span_id: otel.SpanId,
+    time_unix_nano: u64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if c.index >= meter.float_up_down_counters.len() || value.is_nan() {
+        return
+    }
+    let ex: Option<Exemplar> = make_float_exemplar(trace_id, span_id, time_unix_nano, value)
+    if !add_float_series(
+        mut meter.float_up_down_counters[c.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        move ex,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
 /// Sets the instantaneous value of gauge `g` on `meter`.
 pub fn GaugeInstrument.set(
     g: GaugeInstrument,
@@ -426,7 +887,34 @@ pub fn GaugeInstrument.set(
     if g.index >= meter.gauges.len() {
         return
     }
-    set_float_series(mut meter.gauges[g.index].series, value, attributes.view_of())
+    if !set_float_series(
+        mut meter.gauges[g.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+/// Sets the instantaneous integer value of gauge `g` on `meter`.
+pub fn IntGauge.set(
+    g: IntGauge,
+    mut meter: Meter,
+    value: i64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if g.index >= meter.int_gauges.len() {
+        return
+    }
+    if !set_int_series(
+        mut meter.int_gauges[g.index].series,
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
 }
 
 /// Records an observation `value` into histogram `h` on `meter`.
@@ -440,12 +928,203 @@ pub fn HistogramInstrument.record(
     if h.index >= meter.histograms.len() || value.is_nan() || value < 0.0 {
         return
     }
-    record_histogram_series(
+    if !record_histogram_series(
         mut meter.histograms[h.index].series,
         meter.histograms[h.index].explicit_bounds.view_of(),
         value,
         attributes.view_of(),
-    )
+        meter.max_series_per_instrument,
+        .None,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+/// Records an observation `value` into histogram `h` on `meter` and attaches an `Exemplar`.
+/// Drops `NaN` and negative values per the OpenTelemetry Metrics API & SDK specification.
+pub fn HistogramInstrument.record_with_exemplar(
+    h: HistogramInstrument,
+    mut meter: Meter,
+    value: f64,
+    trace_id: otel.TraceId,
+    span_id: otel.SpanId,
+    time_unix_nano: u64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if h.index >= meter.histograms.len() || value.is_nan() || value < 0.0 {
+        return
+    }
+    let ex: Option<Exemplar> = make_float_exemplar(trace_id, span_id, time_unix_nano, value)
+    if !record_histogram_series(
+        mut meter.histograms[h.index].series,
+        meter.histograms[h.index].explicit_bounds.view_of(),
+        value,
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        move ex,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+/// Records a non-negative integer observation `value` into histogram `h` on `meter`.
+pub fn IntHistogram.record(
+    h: IntHistogram,
+    mut meter: Meter,
+    value: i64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if h.index >= meter.int_histograms.len() || value < 0i64 {
+        return
+    }
+    if !record_histogram_series(
+        mut meter.int_histograms[h.index].series,
+        meter.int_histograms[h.index].explicit_bounds.view_of(),
+        value.to_f64(),
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        .None,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+/// Records a non-negative integer observation `value` into histogram `h` on `meter` and attaches an `Exemplar`.
+pub fn IntHistogram.record_with_exemplar(
+    h: IntHistogram,
+    mut meter: Meter,
+    value: i64,
+    trace_id: otel.TraceId,
+    span_id: otel.SpanId,
+    time_unix_nano: u64,
+    attributes: Vec<otel.Attribute> = [],
+) {
+    if h.index >= meter.int_histograms.len() || value < 0i64 {
+        return
+    }
+    let ex: Option<Exemplar> = make_int_exemplar(trace_id, span_id, time_unix_nano, value)
+    if !record_histogram_series(
+        mut meter.int_histograms[h.index].series,
+        meter.int_histograms[h.index].explicit_bounds.view_of(),
+        value.to_f64(),
+        attributes.view_of(),
+        meter.max_series_per_instrument,
+        move ex,
+    ) {
+        meter.dropped_series = meter.dropped_series.saturating_add(1u64)
+    }
+}
+
+priv fn collect_int_points(
+    series: [IntSeries],
+    start_time_unix_nano: u64,
+    time_unix_nano: u64,
+) -> Vec<NumberDataPoint> {
+    let points: Vec<NumberDataPoint> = []
+    for s in series {
+        points.push(NumberDataPoint {
+            attributes: clone_attrs(s.attributes.view_of()),
+            start_time_unix_nano,
+            time_unix_nano,
+            value: .Some(.Int(s.value)),
+            exemplars: exemplars_from_opt(s.exemplar),
+            flags: 0u32,
+        })
+    }
+    points
+}
+
+priv fn collect_float_points(
+    series: [FloatSeries],
+    start_time_unix_nano: u64,
+    time_unix_nano: u64,
+) -> Vec<NumberDataPoint> {
+    let points: Vec<NumberDataPoint> = []
+    for s in series {
+        points.push(NumberDataPoint {
+            attributes: clone_attrs(s.attributes.view_of()),
+            start_time_unix_nano,
+            time_unix_nano,
+            value: .Some(.Float(s.value)),
+            exemplars: exemplars_from_opt(s.exemplar),
+            flags: 0u32,
+        })
+    }
+    points
+}
+
+priv fn collect_hist_points(
+    h: HistogramState,
+    start_time_unix_nano: u64,
+    time_unix_nano: u64,
+) -> Vec<HistogramDataPoint> {
+    let points: Vec<HistogramDataPoint> = []
+    for s in h.series {
+        points.push(HistogramDataPoint {
+            attributes: clone_attrs(s.attributes.view_of()),
+            start_time_unix_nano,
+            time_unix_nano,
+            count: s.count,
+            sum: .Some(s.sum),
+            bucket_counts: s.bucket_counts.clone(),
+            explicit_bounds: h.explicit_bounds.clone(),
+            exemplars: exemplars_from_opt(s.exemplar),
+            flags: 0u32,
+            min: s.min,
+            max: s.max,
+        })
+    }
+    points
+}
+
+priv fn collect_int_sums(
+    list: [IntInstrumentState],
+    start_time_unix_nano: u64,
+    time_unix_nano: u64,
+    temporality: AggregationTemporality,
+    is_monotonic: bool,
+    mut out: Vec<Metric>,
+) {
+    for c in list {
+        if c.series.len() == 0u64 {
+            continue
+        }
+        let points: Vec<NumberDataPoint> = collect_int_points(c.series.view_of(), start_time_unix_nano, time_unix_nano)
+        out.push(Metric.sum(c.name, move points, temporality, is_monotonic, c.description, c.unit))
+    }
+}
+
+priv fn collect_float_sums(
+    list: [FloatInstrumentState],
+    start_time_unix_nano: u64,
+    time_unix_nano: u64,
+    temporality: AggregationTemporality,
+    is_monotonic: bool,
+    mut out: Vec<Metric>,
+) {
+    for c in list {
+        if c.series.len() == 0u64 {
+            continue
+        }
+        let points: Vec<NumberDataPoint> = collect_float_points(c.series.view_of(), start_time_unix_nano, time_unix_nano)
+        out.push(Metric.sum(c.name, move points, temporality, is_monotonic, c.description, c.unit))
+    }
+}
+
+priv fn collect_histograms(
+    list: [HistogramState],
+    start_time_unix_nano: u64,
+    time_unix_nano: u64,
+    temporality: AggregationTemporality,
+    mut out: Vec<Metric>,
+) {
+    for h in list {
+        if h.series.len() == 0u64 {
+            continue
+        }
+        let points: Vec<HistogramDataPoint> = collect_hist_points(h, start_time_unix_nano, time_unix_nano)
+        out.push(Metric.histogram(h.name, move points, temporality, h.description, h.unit))
+    }
 }
 
 /// Collects a snapshot of all instruments that have recorded at least one series into `Vec<Metric>`,
@@ -459,78 +1138,26 @@ pub fn Meter.collect(
     temporality: AggregationTemporality = .Cumulative,
 ) -> Vec<Metric> {
     let out: Vec<Metric> = []
-
-    for c in m.counters {
-        if c.series.len() == 0u64 {
-            continue
-        }
-        let points: Vec<NumberDataPoint> = []
-        for s in c.series {
-            points.push(NumberDataPoint.int(
-                time_unix_nano,
-                s.value,
-                clone_attrs(s.attributes.view_of()),
-                m.start_time_unix_nano,
-            ))
-        }
-        out.push(Metric.sum(c.name, move points, temporality, true, c.description, c.unit))
-    }
-
-    for u in m.up_down_counters {
-        if u.series.len() == 0u64 {
-            continue
-        }
-        let points: Vec<NumberDataPoint> = []
-        for s in u.series {
-            points.push(NumberDataPoint.int(
-                time_unix_nano,
-                s.value,
-                clone_attrs(s.attributes.view_of()),
-                m.start_time_unix_nano,
-            ))
-        }
-        out.push(Metric.sum(u.name, move points, temporality, false, u.description, u.unit))
-    }
-
+    collect_int_sums(m.counters.view_of(), m.start_time_unix_nano, time_unix_nano, temporality, true, mut out)
+    collect_int_sums(m.up_down_counters.view_of(), m.start_time_unix_nano, time_unix_nano, temporality, false, mut out)
+    collect_float_sums(m.float_counters.view_of(), m.start_time_unix_nano, time_unix_nano, temporality, true, mut out)
+    collect_float_sums(m.float_up_down_counters.view_of(), m.start_time_unix_nano, time_unix_nano, temporality, false, mut out)
     for g in m.gauges {
         if g.series.len() == 0u64 {
             continue
         }
-        let points: Vec<NumberDataPoint> = []
-        for s in g.series {
-            points.push(NumberDataPoint.float(
-                time_unix_nano,
-                s.value,
-                clone_attrs(s.attributes.view_of()),
-                m.start_time_unix_nano,
-            ))
-        }
+        let points: Vec<NumberDataPoint> = collect_float_points(g.series.view_of(), m.start_time_unix_nano, time_unix_nano)
         out.push(Metric.gauge(g.name, move points, g.description, g.unit))
     }
-
-    for h in m.histograms {
-        if h.series.len() == 0u64 {
+    for g in m.int_gauges {
+        if g.series.len() == 0u64 {
             continue
         }
-        let points: Vec<HistogramDataPoint> = []
-        for s in h.series {
-            points.push(HistogramDataPoint {
-                attributes: clone_attrs(s.attributes.view_of()),
-                start_time_unix_nano: m.start_time_unix_nano,
-                time_unix_nano,
-                count: s.count,
-                sum: .Some(s.sum),
-                bucket_counts: s.bucket_counts.clone(),
-                explicit_bounds: h.explicit_bounds.clone(),
-                exemplars: [],
-                flags: 0u32,
-                min: s.min,
-                max: s.max,
-            })
-        }
-        out.push(Metric.histogram(h.name, move points, temporality, h.description, h.unit))
+        let points: Vec<NumberDataPoint> = collect_int_points(g.series.view_of(), m.start_time_unix_nano, time_unix_nano)
+        out.push(Metric.gauge(g.name, move points, g.description, g.unit))
     }
-
+    collect_histograms(m.histograms.view_of(), m.start_time_unix_nano, time_unix_nano, temporality, mut out)
+    collect_histograms(m.int_histograms.view_of(), m.start_time_unix_nano, time_unix_nano, temporality, mut out)
     out
 }
 
@@ -544,15 +1171,12 @@ pub fn Meter.collect_and_reset(
 ) -> Vec<Metric> {
     let out: Vec<Metric> = m.collect(time_unix_nano, temporality)
     if temporality is .Delta {
-        for c in mut m.counters {
-            c.series.clear()
-        }
-        for u in mut m.up_down_counters {
-            u.series.clear()
-        }
-        for h in mut m.histograms {
-            h.series.clear()
-        }
+        for c in mut m.counters { c.series.clear() }
+        for u in mut m.up_down_counters { u.series.clear() }
+        for c in mut m.float_counters { c.series.clear() }
+        for u in mut m.float_up_down_counters { u.series.clear() }
+        for h in mut m.histograms { h.series.clear() }
+        for h in mut m.int_histograms { h.series.clear() }
         m.start_time_unix_nano = time_unix_nano
     }
     out

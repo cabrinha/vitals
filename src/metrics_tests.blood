@@ -240,7 +240,7 @@ test "otlp metrics protobuf decoder accepts unpacked repeated fixed64/double and
         _ => assert false,
     }
     assert ms[1u64].name == "cleared.oneof"
-    assert ms[1u64].data is .Empty
+    assert ms[1u64].data is .Summary
 }
 
 test "otlp metrics protobuf response decoder handles empty, partialSuccess, and zero partialSuccess" {
@@ -534,15 +534,15 @@ test "Retry-After honors values above max_backoff_ms and fails when exceeding ti
         headers: h_long.clone(),
         body: [],
     }
-    assert resolve_retry_wait_ms(resp_long, 100u64, 10_000u64) == .Some(5000u64)
-    assert resolve_retry_wait_ms(resp_long, 100u64, 0u64) == .Some(5000u64)
+    assert resolve_retry_wait_ms(resp_long, 100u64, 0u32, 1_000_000u64, 10_000u64, true) == .Some(5000u64)
+    assert resolve_retry_wait_ms(resp_long, 100u64, 0u32, 1_000_000u64, 0u64, false) == .Some(5000u64)
     let resp_too_long: http.ClientResponse = http.ClientResponse {
         status: 429u16,
         headers: h_too_long.clone(),
         body: [],
     }
-    assert resolve_retry_wait_ms(resp_too_long, 100u64, 10_000u64) is .None
-    assert resolve_retry_wait_ms(resp_too_long, 100u64, 0u64) == .Some(30_000u64)
+    assert resolve_retry_wait_ms(resp_too_long, 100u64, 0u32, 1_000_000u64, 10_000u64, true) is .None
+    assert resolve_retry_wait_ms(resp_too_long, 100u64, 0u32, 1_000_000u64, 0u64, false) == .Some(30_000u64)
 
     let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
         .with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/metrics-long" }, 429u16, move h_long, []))
@@ -629,4 +629,110 @@ test "AnyValue protobuf decoder rejects heterogeneous arrays and skips kvlist_va
     assert res.attributes.len() == 1u64
     assert res.attributes[0].key == "ok"
     assert res.attributes[0].value == .Str("good-val")
+}
+
+test "otlp metrics Summary and ExponentialHistogram round-trip via protobuf and encode as OTLP/JSON" {
+    let tid: otel.TraceId = otel.TraceId.from_halves(0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64)
+    let sid: otel.SpanId = otel.SpanId.from_u64(0x2122_2324_2526_2728u64)
+
+    let exp_hist: Metric = Metric.exponential_histogram(
+        "rpc.server.duration",
+        [
+            ExponentialHistogramDataPoint {
+                attributes: [otel.Attribute.str("rpc.method", "List")],
+                start_time_unix_nano: 100u64,
+                time_unix_nano: 200u64,
+                count: 10u64,
+                sum: .Some(12.5),
+                scale: -2i32,
+                zero_count: 3u64,
+                positive: .Some(ExponentialBuckets {
+                    offset: -1i32,
+                    bucket_counts: [1u64, 2u64, 3u64],
+                }),
+                negative: .Some(ExponentialBuckets {
+                    offset: 2i32,
+                    bucket_counts: [1u64],
+                }),
+                flags: 0u32,
+                exemplars: [
+                    Exemplar {
+                        filtered_attributes: [],
+                        time_unix_nano: 150u64,
+                        value: .Some(.Float(4.2)),
+                        span_id: sid,
+                        trace_id: tid,
+                    },
+                ],
+                min: .Some(-1.0),
+                max: .Some(8.0),
+                zero_threshold: 0.001,
+            },
+        ],
+        .Delta,
+        "RPC latency",
+        "ms",
+    )
+
+    let summary: Metric = Metric.summary(
+        "legacy.latency",
+        [
+            SummaryDataPoint {
+                attributes: [otel.Attribute.str("endpoint", "/health")],
+                start_time_unix_nano: 100u64,
+                time_unix_nano: 200u64,
+                count: 42u64,
+                sum: 123.75,
+                quantile_values: [
+                    ValueAtQuantile { quantile: 0.5, value: 1.5 },
+                    ValueAtQuantile { quantile: 0.99, value: 9.25 },
+                ],
+                flags: DATA_POINT_FLAG_NO_RECORDED_VALUE,
+            },
+        ],
+        "Legacy summary",
+        "ms",
+    )
+
+    let metrics: Vec<Metric> = [move exp_hist, move summary]
+    let res: otel.Resource = otel.Resource.with_service_name("svc")
+    let sc: otel.Scope = otel.Scope.new("scope", "1.0.0")
+
+    // Protobuf round-trip
+    let wire: Vec<u8> = encode_metrics_proto(res, sc, metrics.view_of())
+    let decoded: ExportMetricsRequest = decode_export_metrics_request(wire.view_of())?
+    assert decoded.resource_metrics.len() == 1u64
+    assert decoded.resource_metrics[0u64].scope_metrics[0u64].metrics == metrics
+
+    // JSON encoding checks (lowerCamelCase OTLP/JSON)
+    let json_text: str = encode_metrics_json(res, sc, metrics.view_of())
+    let doc: std.json.Doc = std.json.Doc.parse(json_text)?
+    let rm0: std.json.DocNode = doc_at(doc_field(doc.root(), "resourceMetrics")?, 0u64)?
+    let sm0: std.json.DocNode = doc_at(doc_field(rm0, "scopeMetrics")?, 0u64)?
+    let ms: std.json.DocNode = doc_field(sm0, "metrics")?
+    assert ms.len() == 2u64
+
+    let eh_node: std.json.DocNode = doc_field(doc_at(ms, 0u64)?, "exponentialHistogram")?
+    assert doc_field(eh_node, "aggregationTemporality")?.as_u64() == .Some(1u64)
+    let eh_dp0: std.json.DocNode = doc_at(doc_field(eh_node, "dataPoints")?, 0u64)?
+    assert doc_field(eh_dp0, "count")?.as_str() == .Some("10")
+    assert doc_field(eh_dp0, "sum")?.as_f64() == .Some(12.5)
+    assert doc_field(eh_dp0, "scale")?.as_i64() == .Some(-2i64)
+    assert doc_field(eh_dp0, "zeroCount")?.as_str() == .Some("3")
+    assert doc_field(eh_dp0, "zeroThreshold")?.as_f64() == .Some(0.001)
+    let pos: std.json.DocNode = doc_field(eh_dp0, "positive")?
+    assert doc_field(pos, "offset")?.as_i64() == .Some(-1i64)
+    assert doc_at(doc_field(pos, "bucketCounts")?, 2u64)?.as_str() == .Some("3")
+    let neg: std.json.DocNode = doc_field(eh_dp0, "negative")?
+    assert doc_field(neg, "offset")?.as_i64() == .Some(2i64)
+
+    let sm_node: std.json.DocNode = doc_field(doc_at(ms, 1u64)?, "summary")?
+    let sm_dp0: std.json.DocNode = doc_at(doc_field(sm_node, "dataPoints")?, 0u64)?
+    assert doc_field(sm_dp0, "count")?.as_str() == .Some("42")
+    assert doc_field(sm_dp0, "sum")?.as_f64() == .Some(123.75)
+    assert doc_field(sm_dp0, "flags")?.as_u64() == .Some(1u64)
+    let qvs: std.json.DocNode = doc_field(sm_dp0, "quantileValues")?
+    assert qvs.len() == 2u64
+    assert doc_field(doc_at(qvs, 1u64)?, "quantile")?.as_f64() == .Some(0.99)
+    assert doc_field(doc_at(qvs, 1u64)?, "value")?.as_f64() == .Some(9.25)
 }

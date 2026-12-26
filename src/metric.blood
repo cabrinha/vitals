@@ -1,6 +1,7 @@
 /// OpenTelemetry metrics data model matching OTLP v1.x (`Gauge`, `Sum`, `Histogram`,
-/// `NumberDataPoint`, `HistogramDataPoint`, `Exemplar`, `ScopeMetrics`, `ResourceMetrics`,
-/// and `ExportMetricsRequest` / `ExportMetricsResponse`).
+/// `ExponentialHistogram`, `Summary`, `NumberDataPoint`, `HistogramDataPoint`,
+/// `ExponentialHistogramDataPoint`, `SummaryDataPoint`, `Exemplar`, `ScopeMetrics`,
+/// `ResourceMetrics`, and `ExportMetricsRequest` / `ExportMetricsResponse`).
 namespace vitals
 
 /// Bitmask for `DataPointFlags.DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK` (`1`).
@@ -135,6 +136,64 @@ pub struct Histogram {
     pub aggregation_temporality: AggregationTemporality = .Cumulative,
 }
 
+/// Bucket range and counts for positive or negative observations in an `ExponentialHistogramDataPoint`.
+@derive(std.Eq, std.Show)
+pub struct ExponentialBuckets {
+    pub offset: i32 = 0i32,
+    pub bucket_counts: Vec<u64> = [],
+}
+
+/// Single distribution data point belonging to an `ExponentialHistogram` metric.
+@derive(std.Eq, std.Show)
+pub struct ExponentialHistogramDataPoint {
+    pub attributes: Vec<otel.Attribute> = [],
+    pub start_time_unix_nano: u64 = 0u64,
+    pub time_unix_nano: u64 = 0u64,
+    pub count: u64 = 0u64,
+    pub sum: Option<f64> = .None,
+    pub scale: i32 = 0i32,
+    pub zero_count: u64 = 0u64,
+    pub positive: Option<ExponentialBuckets> = .None,
+    pub negative: Option<ExponentialBuckets> = .None,
+    pub flags: u32 = 0u32,
+    pub exemplars: Vec<Exemplar> = [],
+    pub min: Option<f64> = .None,
+    pub max: Option<f64> = .None,
+    pub zero_threshold: f64 = 0.0,
+}
+
+/// OTLP `ExponentialHistogram` metric payload (base-2 exponential-bucket distribution measurements).
+@derive(std.Eq, std.Show)
+pub struct ExponentialHistogram {
+    pub data_points: Vec<ExponentialHistogramDataPoint> = [],
+    pub aggregation_temporality: AggregationTemporality = .Cumulative,
+}
+
+/// Quantile-value pair belonging to a `SummaryDataPoint`.
+@derive(std.Eq, std.Show, Copy)
+pub struct ValueAtQuantile {
+    pub quantile: f64 = 0.0,
+    pub value: f64 = 0.0,
+}
+
+/// Single summary data point belonging to a `Summary` metric.
+@derive(std.Eq, std.Show)
+pub struct SummaryDataPoint {
+    pub attributes: Vec<otel.Attribute> = [],
+    pub start_time_unix_nano: u64 = 0u64,
+    pub time_unix_nano: u64 = 0u64,
+    pub count: u64 = 0u64,
+    pub sum: f64 = 0.0,
+    pub quantile_values: Vec<ValueAtQuantile> = [],
+    pub flags: u32 = 0u32,
+}
+
+/// OTLP `Summary` metric payload (legacy quantile-based summary measurements).
+@derive(std.Eq, std.Show)
+pub struct Summary {
+    pub data_points: Vec<SummaryDataPoint> = [],
+}
+
 /// Discriminated metric payload matching OTLP `Metric.data` `oneof`.
 @derive(std.Eq, std.Show)
 pub enum MetricData {
@@ -142,6 +201,8 @@ pub enum MetricData {
     Gauge(Gauge),
     Sum(Sum),
     Histogram(Histogram),
+    ExponentialHistogram(ExponentialHistogram),
+    Summary(Summary),
 }
 
 /// Single OTLP `Metric` descriptor and data payload.
@@ -207,6 +268,44 @@ pub fn Metric.histogram(
         data: .Histogram(Histogram {
             data_points: move data_points,
             aggregation_temporality,
+        }),
+        metadata: [],
+    }
+}
+
+/// Constructs an `ExponentialHistogram` metric.
+pub fn Metric.exponential_histogram(
+    name: str,
+    move data_points: Vec<ExponentialHistogramDataPoint>,
+    aggregation_temporality: AggregationTemporality = .Cumulative,
+    description: str = "",
+    unit: str = "",
+) -> Metric {
+    Metric {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        data: .ExponentialHistogram(ExponentialHistogram {
+            data_points: move data_points,
+            aggregation_temporality,
+        }),
+        metadata: [],
+    }
+}
+
+/// Constructs a `Summary` metric.
+pub fn Metric.summary(
+    name: str,
+    move data_points: Vec<SummaryDataPoint>,
+    description: str = "",
+    unit: str = "",
+) -> Metric {
+    Metric {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        data: .Summary(Summary {
+            data_points: move data_points,
         }),
         metadata: [],
     }

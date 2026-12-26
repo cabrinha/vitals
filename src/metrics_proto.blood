@@ -96,6 +96,94 @@ priv fn size_histogram(h: Histogram) -> u64 {
     n
 }
 
+priv fn size_sint32_if_nonzero(field: u32, v: i32) -> u64 {
+    if v == 0i32 { 0u64 } else { proto.size_tag(field) + proto.size_sint32(v) }
+}
+
+priv fn size_double_if_nonzero(field: u32, v: f64) -> u64 {
+    if std.f64.to_bits(v) == 0u64 { 0u64 } else { proto.size_tag(field) + 8u64 }
+}
+
+priv fn size_packed_uint64(field: u32, values: [u64]) -> u64 {
+    if values.len() == 0u64 { return 0u64 }
+    let inner: u64 = 0u64
+    for v in values {
+        inner += proto.size_varint(v)
+    }
+    size_ld_field(field, inner)
+}
+
+priv fn size_exponential_buckets(b: ExponentialBuckets) -> u64 {
+    size_sint32_if_nonzero(1u32, b.offset) + size_packed_uint64(2u32, b.bucket_counts.view_of())
+}
+
+priv fn size_exponential_histogram_data_point(dp: ExponentialHistogramDataPoint) -> u64 {
+    let n: u64 = size_fixed64_if_nonzero(2u32, dp.start_time_unix_nano)
+        + size_fixed64_if_nonzero(3u32, dp.time_unix_nano)
+        + size_fixed64_if_nonzero(4u32, dp.count)
+        + size_sint32_if_nonzero(6u32, dp.scale)
+        + size_fixed64_if_nonzero(7u32, dp.zero_count)
+        + size_u32_if_nonzero(11u32, dp.flags)
+        + size_double_if_nonzero(15u32, dp.zero_threshold)
+    if dp.sum is .Some(_) {
+        n += proto.size_tag(5u32) + 8u64
+    }
+    if dp.positive is .Some(pos) {
+        n += size_ld_field(8u32, size_exponential_buckets(pos))
+    }
+    if dp.negative is .Some(neg) {
+        n += size_ld_field(10u32, size_exponential_buckets(neg))
+    }
+    if dp.min is .Some(_) {
+        n += proto.size_tag(13u32) + 8u64
+    }
+    if dp.max is .Some(_) {
+        n += proto.size_tag(14u32) + 8u64
+    }
+    for attr in dp.attributes {
+        n += size_ld_field(9u32, size_key_value(attr))
+    }
+    for ex in dp.exemplars {
+        n += size_ld_field(12u32, size_exemplar(ex))
+    }
+    n
+}
+
+priv fn size_exponential_histogram(eh: ExponentialHistogram) -> u64 {
+    let n: u64 = size_enum_if_nonzero(2u32, eh.aggregation_temporality.to_i32())
+    for dp in eh.data_points {
+        n += size_ld_field(1u32, size_exponential_histogram_data_point(dp))
+    }
+    n
+}
+
+priv fn size_value_at_quantile(q: ValueAtQuantile) -> u64 {
+    size_double_if_nonzero(1u32, q.quantile) + size_double_if_nonzero(2u32, q.value)
+}
+
+priv fn size_summary_data_point(dp: SummaryDataPoint) -> u64 {
+    let n: u64 = size_fixed64_if_nonzero(2u32, dp.start_time_unix_nano)
+        + size_fixed64_if_nonzero(3u32, dp.time_unix_nano)
+        + size_fixed64_if_nonzero(4u32, dp.count)
+        + size_double_if_nonzero(5u32, dp.sum)
+        + size_u32_if_nonzero(8u32, dp.flags)
+    for q in dp.quantile_values {
+        n += size_ld_field(6u32, size_value_at_quantile(q))
+    }
+    for attr in dp.attributes {
+        n += size_ld_field(7u32, size_key_value(attr))
+    }
+    n
+}
+
+priv fn size_summary(sm: Summary) -> u64 {
+    let n: u64 = 0u64
+    for dp in sm.data_points {
+        n += size_ld_field(1u32, size_summary_data_point(dp))
+    }
+    n
+}
+
 priv fn size_metric(m: Metric) -> u64 {
     let n: u64 = size_str_if_nonempty(1u32, m.name)
         + size_str_if_nonempty(2u32, m.description)
@@ -105,6 +193,8 @@ priv fn size_metric(m: Metric) -> u64 {
         .Gauge(g) => size_ld_field(5u32, size_gauge(g)),
         .Sum(s) => size_ld_field(7u32, size_sum(s)),
         .Histogram(h) => size_ld_field(9u32, size_histogram(h)),
+        .ExponentialHistogram(eh) => size_ld_field(10u32, size_exponential_histogram(eh)),
+        .Summary(sm) => size_ld_field(11u32, size_summary(sm)),
     }
     for kv in m.metadata {
         n += size_ld_field(12u32, size_key_value(kv))
@@ -182,6 +272,61 @@ priv fn write_histogram_data_point_field(mut w: proto.Writer, dp: HistogramDataP
     }
 }
 
+priv fn write_exponential_buckets_field(mut w: proto.Writer, field: proto.FieldNumber, b: ExponentialBuckets) {
+    w.write_message_header(field, size_exponential_buckets(b))
+    w.sint32(1u32, b.offset)
+    w.packed_uint64(2u32, b.bucket_counts.view_of())
+}
+
+priv fn write_exponential_histogram_data_point_field(mut w: proto.Writer, dp: ExponentialHistogramDataPoint) {
+    w.write_message_header(1u32, size_exponential_histogram_data_point(dp))
+    w.fixed64(2u32, dp.start_time_unix_nano)
+    w.fixed64(3u32, dp.time_unix_nano)
+    w.fixed64(4u32, dp.count)
+    if dp.sum is .Some(s) {
+        w.present_double(5u32, s)
+    }
+    w.sint32(6u32, dp.scale)
+    w.fixed64(7u32, dp.zero_count)
+    if dp.positive is .Some(pos) {
+        write_exponential_buckets_field(mut w, 8u32, pos)
+    }
+    for attr in dp.attributes {
+        write_key_value_field(mut w, 9u32, attr)
+    }
+    if dp.negative is .Some(neg) {
+        write_exponential_buckets_field(mut w, 10u32, neg)
+    }
+    w.uint32(11u32, dp.flags)
+    for ex in dp.exemplars {
+        write_exemplar_field(mut w, 12u32, ex)
+    }
+    if dp.min is .Some(lo) {
+        w.present_double(13u32, lo)
+    }
+    if dp.max is .Some(hi) {
+        w.present_double(14u32, hi)
+    }
+    w.double(15u32, dp.zero_threshold)
+}
+
+priv fn write_summary_data_point_field(mut w: proto.Writer, dp: SummaryDataPoint) {
+    w.write_message_header(1u32, size_summary_data_point(dp))
+    w.fixed64(2u32, dp.start_time_unix_nano)
+    w.fixed64(3u32, dp.time_unix_nano)
+    w.fixed64(4u32, dp.count)
+    w.double(5u32, dp.sum)
+    for q in dp.quantile_values {
+        w.write_message_header(6u32, size_value_at_quantile(q))
+        w.double(1u32, q.quantile)
+        w.double(2u32, q.value)
+    }
+    for attr in dp.attributes {
+        write_key_value_field(mut w, 7u32, attr)
+    }
+    w.uint32(8u32, dp.flags)
+}
+
 priv fn write_metric_field_sized(mut w: proto.Writer, m: Metric, metric_len: u64) {
     w.write_message_header(2u32, metric_len)
     w.string(1u32, m.name)
@@ -209,6 +354,19 @@ priv fn write_metric_field_sized(mut w: proto.Writer, m: Metric, metric_len: u64
                 write_histogram_data_point_field(mut w, dp)
             }
             w.enum_i32(2u32, h.aggregation_temporality.to_i32())
+        },
+        .ExponentialHistogram(eh) => {
+            w.write_message_header(10u32, size_exponential_histogram(eh))
+            for dp in eh.data_points {
+                write_exponential_histogram_data_point_field(mut w, dp)
+            }
+            w.enum_i32(2u32, eh.aggregation_temporality.to_i32())
+        },
+        .Summary(sm) => {
+            w.write_message_header(11u32, size_summary(sm))
+            for dp in sm.data_points {
+                write_summary_data_point_field(mut w, dp)
+            }
         },
     }
     for kv in m.metadata {
@@ -457,6 +615,125 @@ priv fn decode_histogram_into(mut r: proto.Reader, data: [u8], mut h: Histogram)
     }
 }
 
+priv fn decode_exponential_buckets(mut r: proto.Reader, data: [u8]) -> ExponentialBuckets fails { proto.Error } {
+    let b: ExponentialBuckets = ExponentialBuckets {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => b.offset = r.sint32(data, f)?,
+            2u32 => r.read_repeated_uint64(data, f, mut b.bucket_counts)?,
+            _ => (),
+        }
+    }
+    b
+}
+
+priv fn decode_exponential_histogram_data_point(
+    mut r: proto.Reader,
+    data: [u8],
+) -> ExponentialHistogramDataPoint fails { proto.Error } {
+    let dp: ExponentialHistogramDataPoint = ExponentialHistogramDataPoint {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2u32 => dp.start_time_unix_nano = r.fixed64(data, f)?,
+            3u32 => dp.time_unix_nano = r.fixed64(data, f)?,
+            4u32 => dp.count = r.fixed64(data, f)?,
+            5u32 => dp.sum = .Some(r.double(data, f)?),
+            6u32 => dp.scale = r.sint32(data, f)?,
+            7u32 => dp.zero_count = r.fixed64(data, f)?,
+            8u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                dp.positive = .Some(decode_exponential_buckets(mut sub, data)?)
+            },
+            9u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    dp.attributes.push(move kv)
+                }
+            },
+            10u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                dp.negative = .Some(decode_exponential_buckets(mut sub, data)?)
+            },
+            11u32 => dp.flags = r.uint32(data, f)?,
+            12u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                dp.exemplars.push(decode_exemplar(mut sub, data)?)
+            },
+            13u32 => dp.min = .Some(r.double(data, f)?),
+            14u32 => dp.max = .Some(r.double(data, f)?),
+            15u32 => dp.zero_threshold = r.double(data, f)?,
+            _ => (),
+        }
+    }
+    dp
+}
+
+priv fn decode_exponential_histogram_into(
+    mut r: proto.Reader,
+    data: [u8],
+    mut eh: ExponentialHistogram,
+) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                eh.data_points.push(decode_exponential_histogram_data_point(mut sub, data)?)
+            },
+            2u32 => eh.aggregation_temporality = AggregationTemporality.from_i32(r.enum_i32(data, f)?),
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_value_at_quantile(mut r: proto.Reader, data: [u8]) -> ValueAtQuantile fails { proto.Error } {
+    let q: ValueAtQuantile = ValueAtQuantile {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => q.quantile = r.double(data, f)?,
+            2u32 => q.value = r.double(data, f)?,
+            _ => (),
+        }
+    }
+    q
+}
+
+priv fn decode_summary_data_point(mut r: proto.Reader, data: [u8]) -> SummaryDataPoint fails { proto.Error } {
+    let dp: SummaryDataPoint = SummaryDataPoint {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2u32 => dp.start_time_unix_nano = r.fixed64(data, f)?,
+            3u32 => dp.time_unix_nano = r.fixed64(data, f)?,
+            4u32 => dp.count = r.fixed64(data, f)?,
+            5u32 => dp.sum = r.double(data, f)?,
+            6u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                dp.quantile_values.push(decode_value_at_quantile(mut sub, data)?)
+            },
+            7u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    dp.attributes.push(move kv)
+                }
+            },
+            8u32 => dp.flags = r.uint32(data, f)?,
+            _ => (),
+        }
+    }
+    dp
+}
+
+priv fn decode_summary_into(mut r: proto.Reader, data: [u8], mut sm: Summary) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                sm.data_points.push(decode_summary_data_point(mut sub, data)?)
+            },
+            _ => (),
+        }
+    }
+}
+
 priv fn decode_metric(mut r: proto.Reader, data: [u8]) -> Metric fails { proto.Error } {
     let m: Metric = Metric { name: "" }
     while r.next(data)? is .Some(f) {
@@ -491,9 +768,23 @@ priv fn decode_metric(mut r: proto.Reader, data: [u8]) -> Metric fails { proto.E
                 decode_histogram_into(mut sub, data, mut h)?
                 m.data = .Histogram(move h)
             },
-            10u32 | 11u32 => {
-                let _ = r.child(data, f)?
-                m.data = .Empty
+            10u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let eh: ExponentialHistogram = match std.mem.replace<MetricData>(mut m.data, .Empty) {
+                    .ExponentialHistogram(prev) => move prev,
+                    _ => ExponentialHistogram { aggregation_temporality: .Unspecified },
+                }
+                decode_exponential_histogram_into(mut sub, data, mut eh)?
+                m.data = .ExponentialHistogram(move eh)
+            },
+            11u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let sm: Summary = match std.mem.replace<MetricData>(mut m.data, .Empty) {
+                    .Summary(prev) => move prev,
+                    _ => Summary {},
+                }
+                decode_summary_into(mut sub, data, mut sm)?
+                m.data = .Summary(move sm)
             },
             12u32 => {
                 let sub: proto.Reader = r.child(data, f)?

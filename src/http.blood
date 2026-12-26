@@ -11,6 +11,15 @@ pub const DEFAULT_OTLP_METRICS_ENDPOINT: str = "http://localhost:4318/v1/metrics
 /// Default OTLP/HTTP logs endpoint (`http://localhost:4318/v1/logs`).
 pub const DEFAULT_OTLP_LOGS_ENDPOINT: str = "http://localhost:4318/v1/logs"
 
+/// Default `telemetry.sdk.name` attached by `default_sdk_resource`.
+pub const SDK_NAME: str = "vitals"
+
+/// Default `telemetry.sdk.language` attached by `default_sdk_resource`.
+pub const SDK_LANGUAGE: str = "blood"
+
+/// Default `telemetry.sdk.version` attached by `default_sdk_resource`.
+pub const SDK_VERSION: str = "0.2.5"
+
 priv fn trim_ows(bytes: [u8], start: u64, end: u64) -> (u64, u64) requires start <= end && end <= bytes.len() {
     let s: u64 = start
     let e: u64 = end
@@ -210,11 +219,156 @@ pub fn TelemetryConfig.default() -> TelemetryConfig {
 }
 
 /// Loads trace, metric, and log OTLP/HTTP configurations from standard `OTEL_*` environment variables.
+///
+/// Note: Custom TLS certificate env vars (`OTEL_EXPORTER_OTLP_*_CERTIFICATE`,
+/// `OTEL_EXPORTER_OTLP_*_CLIENT_CERTIFICATE`, `OTEL_EXPORTER_OTLP_*_CLIENT_KEY`) are not yet
+/// plumbed into `http.Client` / `otel.OtlpHttpConfig`; tracked upstream in `anomalyco/blood#2936`.
 pub fn TelemetryConfig.from_env() -> TelemetryConfig needs { std.sys.Env } fails { otel.Error } {
     TelemetryConfig {
         traces: traces_config_from_env()?,
         metrics: metrics_config_from_env()?,
         logs: logs_config_from_env()?,
+    }
+}
+
+priv fn has_resource_attr(attrs: [otel.Attribute], key: str) -> bool {
+    for attr in attrs {
+        if attr.key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `base` with OpenTelemetry SDK default attributes attached when missing:
+/// `service.name = "unknown_service"`, `telemetry.sdk.name = "vitals"`,
+/// `telemetry.sdk.language = "blood"`, and `telemetry.sdk.version = "0.2.5"`.
+/// Existing attributes on `base` are preserved unchanged.
+pub fn default_sdk_resource(move base: otel.Resource) -> otel.Resource {
+    if !has_resource_attr(base.attributes.view_of(), "service.name") {
+        base.attributes.push(otel.Attribute.str("service.name", "unknown_service"))
+    }
+    if !has_resource_attr(base.attributes.view_of(), "telemetry.sdk.name") {
+        base.attributes.push(otel.Attribute.str("telemetry.sdk.name", SDK_NAME))
+    }
+    if !has_resource_attr(base.attributes.view_of(), "telemetry.sdk.language") {
+        base.attributes.push(otel.Attribute.str("telemetry.sdk.language", SDK_LANGUAGE))
+    }
+    if !has_resource_attr(base.attributes.view_of(), "telemetry.sdk.version") {
+        base.attributes.push(otel.Attribute.str("telemetry.sdk.version", SDK_VERSION))
+    }
+    move base
+}
+
+priv fn read_env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(raw) = read_env_trimmed(name) else {
+        return fallback
+    }
+    let b: [u8] = raw
+    let at: u64 = 0u64
+    let parsed: u64 = try {
+        std.bytes.parse_u64(b, 10u8, mut at)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return fallback,
+    }
+    if at != b.len() {
+        return fallback
+    }
+    parsed
+}
+
+/// Returns `true` when `OTEL_SDK_DISABLED` is set to `"true"` (ASCII case-insensitive).
+pub fn is_sdk_disabled() -> bool needs { std.sys.Env } {
+    match read_env_trimmed("OTEL_SDK_DISABLED") {
+        .Some(v) => std.text.eq_ignore_ascii_case(v, "true"),
+        .None => false,
+    }
+}
+
+/// Reads `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, or `OTEL_LOGS_EXPORTER` for `signal`
+/// (`"traces"`, `"metrics"`, or `"logs"`), defaulting to `"otlp"` when unset or blank.
+pub fn exporter_selection_from_env(signal: str) -> str needs { std.sys.Env } {
+    let var_name: str = if std.text.eq_ignore_ascii_case(signal, "traces") {
+        "OTEL_TRACES_EXPORTER"
+    } else if std.text.eq_ignore_ascii_case(signal, "metrics") {
+        "OTEL_METRICS_EXPORTER"
+    } else if std.text.eq_ignore_ascii_case(signal, "logs") {
+        "OTEL_LOGS_EXPORTER"
+    } else {
+        return "otlp"
+    }
+    read_env_trimmed(var_name) ?? "otlp"
+}
+
+/// Reads comma-separated propagator names from `OTEL_PROPAGATORS`, defaulting to
+/// `["tracecontext", "baggage"]` when unset or blank.
+pub fn propagators_from_env() -> Vec<str> needs { std.sys.Env } {
+    let .Some(raw) = read_env_trimmed("OTEL_PROPAGATORS") else {
+        return ["tracecontext", "baggage"]
+    }
+    let out: Vec<str> = []
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let comma: u64 = b.find_byte(pos, n, 44u8)
+        let (s, e): (u64, u64) = trim_ows(b, pos, comma)
+        pos = if comma < n { comma + 1u64 } else { n }
+        if s == e {
+            continue
+        }
+        if (try std.text.from_utf8_slice(b[s..e])) is .Ok(item) {
+            out.push(move item)
+        }
+    }
+    if out.len() == 0u64 {
+        return ["tracecontext", "baggage"]
+    }
+    out
+}
+
+/// Reads `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` (`"cumulative"` or `"delta"`,
+/// ASCII case-insensitive), defaulting to `.Cumulative`.
+pub fn metrics_temporality_from_env() -> AggregationTemporality needs { std.sys.Env } {
+    match read_env_trimmed("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE") {
+        .Some(v) => if std.text.eq_ignore_ascii_case(v, "delta") {
+            .Delta
+        } else {
+            .Cumulative
+        },
+        .None => .Cumulative,
+    }
+}
+
+/// Reads `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION`, defaulting to
+/// `"explicit_bucket_histogram"` when unset or blank.
+pub fn default_histogram_aggregation_from_env() -> str needs { std.sys.Env } {
+    read_env_trimmed("OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION")
+        ?? "explicit_bucket_histogram"
+}
+
+/// Reads `BatcherConfig` for logs from `OTEL_BLRP_MAX_QUEUE_SIZE`, `OTEL_BLRP_SCHEDULE_DELAY`,
+/// `OTEL_BLRP_EXPORT_TIMEOUT`, and `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE`.
+pub fn blrp_config_from_env() -> BatcherConfig needs { std.sys.Env } {
+    let base: BatcherConfig = BatcherConfig.default_logs()
+    BatcherConfig {
+        max_queue_size: read_env_u64("OTEL_BLRP_MAX_QUEUE_SIZE", base.max_queue_size),
+        max_export_batch_size: read_env_u64("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", base.max_export_batch_size),
+        scheduled_delay_ms: read_env_u64("OTEL_BLRP_SCHEDULE_DELAY", base.scheduled_delay_ms),
+        export_timeout_ms: read_env_u64("OTEL_BLRP_EXPORT_TIMEOUT", base.export_timeout_ms),
+        drop_policy: base.drop_policy,
+    }
+}
+
+/// Reads `otel.BatchConfig` for spans from `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_SCHEDULE_DELAY`,
+/// `OTEL_BSP_EXPORT_TIMEOUT`, and `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`.
+pub fn bsp_config_from_env() -> otel.BatchConfig needs { std.sys.Env } {
+    let base: otel.BatchConfig = otel.BatchConfig.default()
+    otel.BatchConfig {
+        max_queue_size: read_env_u64("OTEL_BSP_MAX_QUEUE_SIZE", base.max_queue_size),
+        max_export_batch_size: read_env_u64("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", base.max_export_batch_size),
+        scheduled_delay_ms: read_env_u64("OTEL_BSP_SCHEDULE_DELAY", base.scheduled_delay_ms),
+        export_timeout_ms: read_env_u64("OTEL_BSP_EXPORT_TIMEOUT", base.export_timeout_ms),
     }
 }
 
@@ -248,9 +402,143 @@ priv fn is_otlp_retryable_client_error(err: http.ClientError) -> bool {
     }
 }
 
-priv fn parse_retry_after_ms(raw: str) -> Option<u64> {
-    let secs: u64 = http.parse_retry_after_secs(raw)?
-    .Some(secs.saturating_mul(1000u64))
+@overflow(wrap)
+priv fn mix_u64(x: u64) -> u64 {
+    let z: u64 = (x ^ (x >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let w: u64 = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    w ^ (w >> 31u64)
+}
+
+/// Returns a deterministically jittered retry delay in `[backoff_ms / 2, backoff_ms]`
+/// derived from `now_ms` and `attempt` (returns `0` when `backoff_ms == 0`).
+pub fn jitter_backoff_ms(backoff_ms: u64, attempt: u32, now_ms: u64) -> u64 {
+    if backoff_ms == 0u64 {
+        return 0u64
+    }
+    let half: u64 = backoff_ms / 2u64
+    let span: u64 = backoff_ms - half
+    let h: u64 = mix_u64(mix_u64(now_ms) ^ mix_u64(attempt.to_u64()))
+    half + (h % (span + 1u64))
+}
+
+priv fn parse_ascii_digits(b: [u8], start: u64, len: u64) -> Option<u64> {
+    if start + len > b.len() {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..len {
+        let ch: u8 = b[start + i]
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (ch - 48u8).to_u64()
+    }
+    .Some(val)
+}
+
+priv fn is_imf_day_name(b: [u8], start: u64) -> bool {
+    let .Some(s) = (try { .Some(std.text.from_utf8_slice(b[start..start + 3u64])?) } catch { std.Malformed { .. } => .None }) else {
+        return false
+    }
+    s == "Mon" || s == "Tue" || s == "Wed" || s == "Thu" || s == "Fri" || s == "Sat" || s == "Sun"
+}
+
+priv fn parse_imf_month(b: [u8], start: u64) -> Option<u64> {
+    let s: str = try { std.text.from_utf8_slice(b[start..start + 3u64])? } catch { std.Malformed { .. } => return .None }
+    if s == "Jan" { .Some(1u64) }
+    else if s == "Feb" { .Some(2u64) }
+    else if s == "Mar" { .Some(3u64) }
+    else if s == "Apr" { .Some(4u64) }
+    else if s == "May" { .Some(5u64) }
+    else if s == "Jun" { .Some(6u64) }
+    else if s == "Jul" { .Some(7u64) }
+    else if s == "Aug" { .Some(8u64) }
+    else if s == "Sep" { .Some(9u64) }
+    else if s == "Oct" { .Some(10u64) }
+    else if s == "Nov" { .Some(11u64) }
+    else if s == "Dec" { .Some(12u64) }
+    else { .None }
+}
+
+priv fn is_leap_year(year: u64) -> bool {
+    (year % 4u64 == 0u64 && year % 100u64 != 0u64) || year % 400u64 == 0u64
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2u64 {
+        if is_leap_year(year) { 29u64 } else { 28u64 }
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        30u64
+    } else {
+        31u64
+    }
+}
+
+priv fn days_from_civil(year: u64, month: u64, day: u64) -> i64 {
+    let y: i64 = year.to_i64() - (if month <= 2u64 { 1i64 } else { 0i64 })
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let m: i64 = month.to_i64()
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+priv fn has_imf_delims(b: [u8]) -> bool {
+    b.len() == 29u64
+        && b[3u64] == 44u8
+        && b[4u64] == 32u8
+        && b[7u64] == 32u8
+        && b[11u64] == 32u8
+        && b[16u64] == 32u8
+        && b[19u64] == 58u8
+        && b[22u64] == 58u8
+        && b[25u64] == 32u8
+        && b[26u64] == 71u8
+        && b[27u64] == 77u8
+        && b[28u64] == 84u8
+}
+
+priv fn parse_imf_fixdate_ms(raw: str, now_ms: u64) -> Option<u64> {
+    let rb: [u8] = raw
+    let (s, e): (u64, u64) = trim_ows(rb, 0u64, rb.len())
+    let b: [u8] = rb[s..e]
+    if !has_imf_delims(b) || !is_imf_day_name(b, 0u64) {
+        return .None
+    }
+    let day: u64 = parse_ascii_digits(b, 5u64, 2u64)?
+    let month: u64 = parse_imf_month(b, 8u64)?
+    let year: u64 = parse_ascii_digits(b, 12u64, 4u64)?
+    let hour: u64 = parse_ascii_digits(b, 17u64, 2u64)?
+    let minute: u64 = parse_ascii_digits(b, 20u64, 2u64)?
+    let second: u64 = parse_ascii_digits(b, 23u64, 2u64)?
+    if year < 1970u64 || day == 0u64 || day > days_in_month(year, month) {
+        return .None
+    }
+    if hour > 23u64 || minute > 59u64 || second > 60u64 {
+        return .None
+    }
+    let days: i64 = days_from_civil(year, month, day)
+    if days < 0i64 {
+        return .Some(0u64)
+    }
+    let secs: u64 = days.to_u64()
+        .saturating_mul(86_400u64)
+        .saturating_add(hour * 3_600u64)
+        .saturating_add(minute * 60u64)
+        .saturating_add(std.num.min<u64>(second, 59u64))
+    let target_ms: u64 = secs.saturating_mul(1000u64)
+    .Some(target_ms.saturating_sub(now_ms))
+}
+
+/// Parses an RFC 9110 `Retry-After` header value (integer delay-seconds or IMF-fixdate)
+/// into a delay in milliseconds relative to `now_ms`.
+pub fn parse_retry_after_ms(raw: str, now_ms: u64) -> Option<u64> {
+    if http.parse_retry_after_secs(raw) is .Some(secs) {
+        return .Some(secs.saturating_mul(1000u64))
+    }
+    parse_imf_fixdate_ms(raw, now_ms)
 }
 
 priv fn is_reserved_otlp_header(name: str) -> bool {
@@ -304,18 +592,66 @@ priv fn clone_bytes_vec(src: [u8]) -> Vec<u8> {
     v
 }
 
+priv fn is_gzip_content_encoding(resp: http.ClientResponse) -> bool {
+    let .Some(raw) = resp.headers.get("Content-Encoding") else {
+        return false
+    }
+    let b: [u8] = raw
+    let (s, e): (u64, u64) = trim_ows(b, 0u64, b.len())
+    if s == e {
+        return false
+    }
+    match (try std.text.from_utf8_slice(b[s..e])) {
+        .Ok(v) => std.text.eq_ignore_ascii_case(v, "gzip"),
+        .Err(_) => false,
+    }
+}
+
+priv fn decode_response_body(
+    move resp: http.ClientResponse,
+    max_response_bytes: u64,
+) -> Vec<u8> fails { otel.Error } {
+    if resp.body.len() == 0u64 || !is_gzip_content_encoding(resp) {
+        return move resp.body
+    }
+    try {
+        std.compress.gzip.decompress(resp.body.view_of(), max_response_bytes)?
+    } catch {
+        err => fail otel.Error.Http {
+            detail: "failed to decompress gzip OTLP response: ${std.text.show(err)}",
+            status: resp.status,
+            retryable: false,
+        },
+    }
+}
+
+priv fn remaining_budget_ms(deadline_ms: u64, now_ms: u64, has_deadline: bool) -> Option<u64> {
+    if !has_deadline {
+        return .Some(std.u64.MAX)
+    }
+    if now_ms >= deadline_ms {
+        return .None
+    }
+    .Some(deadline_ms - now_ms)
+}
+
 priv fn resolve_retry_wait_ms(
     resp: http.ClientResponse,
     backoff_ms: u64,
-    timeout_ms: u64,
+    attempt: u32,
+    now_ms: u64,
+    remaining_ms: u64,
+    has_deadline: bool,
 ) -> Option<u64> {
-    match resp.headers.get("Retry-After") {
-        .Some(ra) => match parse_retry_after_ms(ra) {
-            .Some(ms) => if timeout_ms > 0u64 && ms > timeout_ms { .None } else { .Some(ms) },
-            .None => .Some(backoff_ms),
-        },
-        .None => .Some(backoff_ms),
+    let base_wait: u64 = jitter_backoff_ms(backoff_ms, attempt, now_ms)
+    let wait_ms: u64 = match resp.headers.get("Retry-After") {
+        .Some(ra) => parse_retry_after_ms(ra, now_ms) ?? base_wait,
+        .None => base_wait,
     }
+    if has_deadline && wait_ms >= remaining_ms {
+        return .None
+    }
+    .Some(wait_ms)
 }
 
 priv fn sleep_and_next_backoff(wait_ms: u64, backoff_ms: u64, max_backoff_ms: u64) -> u64 needs { std.sys.Clock } {
@@ -329,6 +665,83 @@ priv fn fail_otlp_http(move detail: str, status: u16, retryable: bool) fails { o
     fail otel.Error.Http { detail: move detail, status, retryable }
 }
 
+priv fn build_attempt_request(
+    config: otel.OtlpHttpConfig,
+    encode_buf: std.bytes.Bytes,
+    gzip_buf: Vec<u8>,
+    deadline_ms: u64,
+    has_deadline: bool,
+) -> http.ClientRequest needs { std.sys.Clock } fails { otel.Error } {
+    let now_req_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let .Some(rem_req_ms) = remaining_budget_ms(deadline_ms, now_req_ms, has_deadline) else {
+        fail otel.Error.Http { detail: "OTLP HTTP request exceeded total timeout budget", status: 0u16, retryable: true }
+    }
+    let req_timeout_ms: u64 = if has_deadline {
+        std.num.min<u64>(config.timeout_ms, rem_req_ms)
+    } else {
+        0u64
+    }
+    let req1: http.ClientRequest = build_encoded_request(
+        config.endpoint,
+        config.protocol,
+        config.compression,
+        config.headers.view_of(),
+        req_timeout_ms,
+        config.max_response_bytes,
+    )?
+    let body_copy: Vec<u8> = match config.compression {
+        .Gzip => clone_bytes_vec(gzip_buf.view_of()),
+        .None => clone_bytes_vec(encode_buf.view_of()),
+    }
+    req1.with_bytes_body(move body_copy)
+}
+
+priv fn wait_before_status_retry(
+    resp: http.ClientResponse,
+    attempt: u32,
+    config: otel.OtlpHttpConfig,
+    backoff_ms: u64,
+    deadline_ms: u64,
+    has_deadline: bool,
+    now_ms: u64,
+) -> u64 needs { std.sys.Clock } fails { otel.Error } {
+    let retryable: bool = otel.is_otlp_retryable_status(resp.status)
+    if !retryable || attempt >= config.max_retries {
+        fail_otlp_http("OTLP HTTP collector returned status ${resp.status}", resp.status, retryable)?
+    }
+    let .Some(rem_ms) = remaining_budget_ms(deadline_ms, now_ms, has_deadline) else {
+        fail otel.Error.Http { detail: "OTLP HTTP collector returned status ${resp.status} after timeout budget exhausted", status: resp.status, retryable }
+    }
+    let .Some(wait_ms) = resolve_retry_wait_ms(resp, backoff_ms, attempt, now_ms, rem_ms, has_deadline) else {
+        fail otel.Error.Http { detail: "OTLP HTTP collector returned status ${resp.status} with Retry-After exceeding timeout", status: resp.status, retryable }
+    }
+    sleep_and_next_backoff(wait_ms, backoff_ms, config.max_backoff_ms)
+}
+
+priv fn wait_before_client_retry(
+    err: http.ClientError,
+    attempt: u32,
+    config: otel.OtlpHttpConfig,
+    backoff_ms: u64,
+    deadline_ms: u64,
+    has_deadline: bool,
+    now_ms: u64,
+) -> u64 needs { std.sys.Clock } fails { otel.Error } {
+    let retryable: bool = is_otlp_retryable_client_error(err)
+    let status: u16 = err.status() ?? 0u16
+    if !retryable || attempt >= config.max_retries {
+        fail_otlp_http("OTLP HTTP request failed", status, retryable)?
+    }
+    let .Some(rem_ms) = remaining_budget_ms(deadline_ms, now_ms, has_deadline) else {
+        fail otel.Error.Http { detail: "OTLP HTTP request failed after timeout budget exhausted", status, retryable }
+    }
+    let wait_ms: u64 = jitter_backoff_ms(backoff_ms, attempt, now_ms)
+    if has_deadline && wait_ms >= rem_ms {
+        fail_otlp_http("OTLP HTTP retry backoff exceeds remaining timeout budget", status, retryable)?
+    }
+    sleep_and_next_backoff(wait_ms, backoff_ms, config.max_backoff_ms)
+}
+
 priv fn send_otlp_bytes(
     config: otel.OtlpHttpConfig,
     encode_buf: std.bytes.Bytes,
@@ -339,52 +752,27 @@ priv fn send_otlp_bytes(
         let _ = std.compress.gzip.compress_into(encode_buf.view_of(), mut gzip_buf)
     }
 
+    let has_deadline: bool = config.timeout_ms > 0u64
+    let start_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let deadline_ms: u64 = if has_deadline { start_ms.saturating_add(config.timeout_ms) } else { 0u64 }
     let attempt: u32 = 0u32
     let backoff_ms: u64 = std.num.min<u64>(config.initial_backoff_ms, config.max_backoff_ms)
     loop {
-        let req1: http.ClientRequest = build_encoded_request(
-            config.endpoint,
-            config.protocol,
-            config.compression,
-            config.headers.view_of(),
-            config.timeout_ms,
-            config.max_response_bytes,
-        )?
-        let body_copy: Vec<u8> = match config.compression {
-            .Gzip => clone_bytes_vec(gzip_buf.view_of()),
-            .None => clone_bytes_vec(encode_buf.view_of()),
-        }
-        let req: http.ClientRequest = req1.with_bytes_body(move body_copy)
-
+        let req: http.ClientRequest = build_attempt_request(config, encode_buf, gzip_buf, deadline_ms, has_deadline)?
         let resp_res: Result<http.ClientResponse, http.ClientError> = try {
             http.Client.execute(req)?
         }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
         match move resp_res {
             .Ok(resp) => {
                 if resp.status >= 200u16 && resp.status < 300u16 {
-                    return move resp.body
+                    return decode_response_body(move resp, config.max_response_bytes)?
                 }
-                let retryable: bool = otel.is_otlp_retryable_status(resp.status)
-                if !retryable || attempt >= config.max_retries {
-                    fail_otlp_http("OTLP HTTP collector returned status ${resp.status}", resp.status, retryable)?
-                }
-                let .Some(wait_ms) = resolve_retry_wait_ms(resp, backoff_ms, config.timeout_ms) else {
-                    fail otel.Error.Http {
-                        detail: "OTLP HTTP collector returned status ${resp.status} with Retry-After exceeding timeout",
-                        status: resp.status,
-                        retryable,
-                    }
-                }
-                backoff_ms = sleep_and_next_backoff(wait_ms, backoff_ms, config.max_backoff_ms)
+                backoff_ms = wait_before_status_retry(resp, attempt, config, backoff_ms, deadline_ms, has_deadline, now_ms)?
                 attempt += 1u32
             },
             .Err(err) => {
-                let retryable: bool = is_otlp_retryable_client_error(err)
-                let status: u16 = err.status() ?? 0u16
-                if !retryable || attempt >= config.max_retries {
-                    fail_otlp_http("OTLP HTTP request failed", status, retryable)?
-                }
-                backoff_ms = sleep_and_next_backoff(backoff_ms, backoff_ms, config.max_backoff_ms)
+                backoff_ms = wait_before_client_retry(err, attempt, config, backoff_ms, deadline_ms, has_deadline, now_ms)?
                 attempt += 1u32
             },
         }
@@ -555,9 +943,9 @@ pub fn Telemetry.new(
 }
 
 /// Creates a `Telemetry` client configured from standard `OTEL_*` environment variables
-/// (`otel.resource_from_env()` + `TelemetryConfig.from_env()`).
+/// (`default_sdk_resource(otel.resource_from_env())` + `TelemetryConfig.from_env()`).
 pub fn Telemetry.from_env(move scope: otel.Scope) -> Telemetry needs { std.sys.Env } fails { otel.Error } {
-    let resource: otel.Resource = otel.resource_from_env()
+    let resource: otel.Resource = default_sdk_resource(otel.resource_from_env())
     let config: TelemetryConfig = TelemetryConfig.from_env()?
     Telemetry.new(move resource, move scope, move config)
 }

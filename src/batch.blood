@@ -64,6 +64,7 @@ pub struct MetricBatcher {
     pub config: BatcherConfig,
     priv queue: std.VecDeque<Metric>,
     priv last_flush_ms: u64,
+    priv has_last_flush: bool,
     priv enqueued: u64,
     priv dropped: u64,
     priv exported: u64,
@@ -78,6 +79,7 @@ pub fn MetricBatcher.new(config: BatcherConfig = BatcherConfig.default()) -> Met
         config,
         queue: std.VecDeque.new<Metric>(),
         last_flush_ms: 0u64,
+        has_last_flush: false,
         enqueued: 0u64,
         dropped: 0u64,
         exported: 0u64,
@@ -114,12 +116,27 @@ pub fn MetricBatcher.stats(b: MetricBatcher) -> otel.BatchStats {
     }
 }
 
-priv fn should_flush_queue(qlen: u64, last_flush_ms: u64, now_ms: u64, cfg: BatcherConfig) -> bool {
+priv fn should_flush_queue(
+    qlen: u64,
+    mut has_last_flush: bool,
+    mut last_flush_ms: u64,
+    now_ms: u64,
+    cfg: BatcherConfig,
+) -> bool {
     if qlen == 0u64 {
         return false
     }
     if cfg.max_export_batch_size > 0u64 && qlen >= cfg.max_export_batch_size {
+        if !has_last_flush {
+            has_last_flush = true
+            last_flush_ms = now_ms
+        }
         return true
+    }
+    if !has_last_flush {
+        has_last_flush = true
+        last_flush_ms = now_ms
+        return false
     }
     now_ms.saturating_sub(last_flush_ms) >= cfg.scheduled_delay_ms
 }
@@ -139,8 +156,10 @@ priv fn drain_batch_into<T>(mut queue: std.VecDeque<T>, max_items: u64, mut out:
 }
 
 /// Returns `true` when the batch size or scheduled delay threshold has been reached.
-pub fn MetricBatcher.should_flush(b: MetricBatcher, now_ms: u64) -> bool {
-    should_flush_queue(b.queue.len(), b.last_flush_ms, now_ms, b.config)
+/// Initializes the baseline flush timestamp on the first non-empty check instead of treating `0`
+/// as 1970-01-01.
+pub fn MetricBatcher.should_flush(mut b: MetricBatcher, now_ms: u64) -> bool {
+    should_flush_queue(b.queue.len(), mut b.has_last_flush, mut b.last_flush_ms, now_ms, b.config)
 }
 
 /// Enqueues `metric`, returning `true` if queued or `false` if dropped due to shutdown,
@@ -183,6 +202,7 @@ pub fn MetricBatcher.take_batch_up_to_into(
     mut out: Vec<Metric>,
 ) -> u64 {
     let taken: u64 = drain_batch_into<Metric>(mut b.queue, max_items, mut out)
+    b.has_last_flush = true
     b.last_flush_ms = now_ms
     taken
 }
@@ -247,8 +267,10 @@ pub fn MetricBatcher.shutdown(mut b: MetricBatcher) -> Vec<Metric> {
 /// `enqueued`, `dropped`, `exported`, `rejected`, and `export_errors`.
 pub struct LogBatcher {
     pub config: BatcherConfig,
+    pub limits: LogRecordLimits = LogRecordLimits.default(),
     priv queue: std.VecDeque<LogRecord>,
     priv last_flush_ms: u64,
+    priv has_last_flush: bool,
     priv enqueued: u64,
     priv dropped: u64,
     priv exported: u64,
@@ -261,8 +283,10 @@ pub struct LogBatcher {
 pub fn LogBatcher.new(config: BatcherConfig = BatcherConfig.default_logs()) -> LogBatcher {
     LogBatcher {
         config,
+        limits: LogRecordLimits.default(),
         queue: std.VecDeque.new<LogRecord>(),
         last_flush_ms: 0u64,
+        has_last_flush: false,
         enqueued: 0u64,
         dropped: 0u64,
         exported: 0u64,
@@ -300,17 +324,20 @@ pub fn LogBatcher.stats(b: LogBatcher) -> otel.BatchStats {
 }
 
 /// Returns `true` when the batch size or scheduled delay threshold has been reached.
-pub fn LogBatcher.should_flush(b: LogBatcher, now_ms: u64) -> bool {
-    should_flush_queue(b.queue.len(), b.last_flush_ms, now_ms, b.config)
+/// Initializes the baseline flush timestamp on the first non-empty check instead of treating `0`
+/// as 1970-01-01.
+pub fn LogBatcher.should_flush(mut b: LogBatcher, now_ms: u64) -> bool {
+    should_flush_queue(b.queue.len(), mut b.has_last_flush, mut b.last_flush_ms, now_ms, b.config)
 }
 
-/// Enqueues `record`, returning `true` if queued or `false` if dropped due to shutdown,
-/// zero capacity, or `DropNewest` overflow.
+/// Enqueues `record`, applying `b.limits`, and returning `true` if queued or `false` if dropped
+/// due to shutdown, zero capacity, or `DropNewest` overflow.
 pub fn LogBatcher.record(mut b: LogBatcher, move record: LogRecord) -> bool {
     if b.is_shutdown || b.config.max_queue_size == 0u64 {
         b.dropped += 1u64
         return false
     }
+    record.apply_limits(b.limits)
     if b.queue.len() >= b.config.max_queue_size {
         match b.config.drop_policy {
             .DropNewest => {
@@ -344,6 +371,7 @@ pub fn LogBatcher.take_batch_up_to_into(
     mut out: Vec<LogRecord>,
 ) -> u64 {
     let taken: u64 = drain_batch_into<LogRecord>(mut b.queue, max_items, mut out)
+    b.has_last_flush = true
     b.last_flush_ms = now_ms
     taken
 }
@@ -419,6 +447,8 @@ priv fn count_metric_data_points(metrics: [Metric]) -> u64 {
             .Gauge(g) => total += g.data_points.len(),
             .Sum(s) => total += s.data_points.len(),
             .Histogram(h) => total += h.data_points.len(),
+            .ExponentialHistogram(eh) => total += eh.data_points.len(),
+            .Summary(sm) => total += sm.data_points.len(),
         }
     }
     total

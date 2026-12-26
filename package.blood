@@ -2,7 +2,7 @@
 /// (Protobuf and JSON) built on Blood's `otel`, `proto`, and `http` packages.
 Package {
     name: "vitals"
-    version: "0.2.4"
+    version: "0.2.5"
     toolchain: "0.0.23"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
