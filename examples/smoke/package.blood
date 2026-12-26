@@ -1,7 +1,7 @@
 Package {
     name: "vitals_smoke"
     entry: "vitals_smoke.main"
-    toolchain: "0.0.22"
+    toolchain: "0.0.23"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -30,7 +30,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh \
-            | sh -s -- --version v0.0.22
+            | sh -s -- --version v0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Fetch Blood packages
@@ -57,7 +57,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/bandage-bin
-          key: bandage-blood-0.0.22-${{ runner.os }}-${{ runner.arch }}
+          key: bandage-blood-0.0.23-${{ runner.os }}-${{ runner.arch }}
 
       - name: Build bandage
         if: steps.bandage-cache.outputs.cache-hit != 'true'
@@ -86,7 +86,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh \
-            | sh -s -- --version v0.0.22
+            | sh -s -- --version v0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Start OTel Collector
