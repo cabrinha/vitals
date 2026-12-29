@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/cabrinha/vitals.svg)](https://bloodpkg.org/pkg/cabrinha/vitals/)
+
 <h1 align="center">
   <img src="assets/lockup.png" width="480" alt="vitals">
 </h1>
